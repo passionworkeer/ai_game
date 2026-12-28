@@ -15,8 +15,6 @@ class ProfileExtractorTest {
     // 昵称提取测试
     @Test
     fun `extract nickname from 叫我`() {
-        // Pattern 3 matches: "(?:叫我|名字是|叫|喊).*?([\u4e00-\u9fa5a-zA-Z0-9]{2,10}?)$"
-        // "叫我" + minimal chars + "小鱼" (2 chars, lazy) at end → captures "小鱼"
         val result = extractor.extract("叫我小鱼")
         assertEquals("小鱼", result.nickname)
     }
@@ -74,6 +72,30 @@ class ProfileExtractorTest {
         val result = extractor.extract("我不喜欢早起")
         val dislikes = extractor.parseJsonArray(result.dislikes ?: "[]")
         assertTrue(dislikes.any { it.contains("早起") })
+    }
+
+    @Test
+    fun `negative preferences stay separate from lists and do not invent a nickname`() {
+        val result = extractor.extract("我不喜欢喝咖啡，喜欢奶茶,可可、果汁。我喜欢猫")
+        assertEquals(listOf("奶茶", "可可", "果汁", "猫"), extractor.parseJsonArray(requireNotNull(result.likes)))
+        assertEquals(listOf("咖啡"), extractor.parseJsonArray(requireNotNull(result.dislikes)))
+        assertNull(result.nickname)
+        assertNull(extractor.extract("我不喜欢吃香菜").likes)
+    }
+
+    @Test
+    fun `phrases do not turn tiredness into joy or unrelated text into promises`() {
+        val result = extractor.extract("今天好累，决定早点睡")
+        assertEquals("stressed", result.mood)
+        assertNull(result.keyEvent)
+        assertEquals("sad", extractor.extract("今天不开心").mood)
+        assertEquals("生日3月12日", extractor.extract("生日是3月12日").keyEvent?.summary)
+    }
+
+    @Test
+    fun `JSON string arrays preserve escaping and ignore malformed legacy values`() {
+        assertEquals(listOf("a\"b"), extractor.parseJsonArray("""["a\"b",null,4]"""))
+        assertEquals(emptyList<String>(), extractor.parseJsonArray("""["invalid" """))
     }
 
     // 心情提取测试

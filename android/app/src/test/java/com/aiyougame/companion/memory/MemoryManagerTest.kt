@@ -14,6 +14,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mockito.kotlin.any
+import org.mockito.kotlin.argumentCaptor
 import org.mockito.kotlin.atLeast
 import org.mockito.kotlin.doReturn
 import org.mockito.kotlin.mock
@@ -41,7 +42,7 @@ class MemoryManagerTest {
             ChatMessageEntity(role = "user", content = "你好", timestamp = 1000, characterCode = "gu_chen"),
             ChatMessageEntity(role = "assistant", content = "你好呀", timestamp = 1001, characterCode = "gu_chen"),
         )
-        whenever(chatMessageDao.queryRecentByCharacter("gu_chen", 20)).doReturn(flowOf(messages))
+        whenever(chatMessageDao.queryRecentByCharacter("gu_chen", 20)).doReturn(flowOf(messages.asReversed()))
 
         val profile = UserProfileEntity(
             characterCode = "gu_chen",
@@ -60,10 +61,23 @@ class MemoryManagerTest {
         val snapshot = manager.buildSnapshot("gu_chen")
 
         assertNotNull(snapshot)
-        assertTrue(snapshot.recentContext.contains("你好"))
+        assertEquals("用户：你好\n助手：你好呀", snapshot.recentContext)
         assertTrue(snapshot.userProfile.contains("昵称：小明"))
         assertTrue(snapshot.userProfile.contains("游戏"))
         assertTrue(snapshot.keyEvents.contains("birthday"))
+    }
+
+    @Test
+    fun `memory prioritizes complete recent turns and never cuts a surrogate pair`() = runTest {
+        whenever(userProfileDao.getByCharacter("gu_chen")).doReturn(null)
+        whenever(keyEventDao.queryByCharacter("gu_chen", 10)).doReturn(flowOf(emptyList()))
+        val old = ChatMessageEntity(role = "user", content = "old".repeat(2000))
+        val latest = ChatMessageEntity(role = "assistant", content = "last")
+        whenever(chatMessageDao.queryRecentByCharacter("gu_chen", 20)).doReturn(flowOf(listOf(latest, old)))
+        assertEquals("助手：last", manager.buildSnapshot("gu_chen").recentContext)
+        val long = latest.copy(content = "😀".repeat(3000))
+        whenever(chatMessageDao.queryRecentByCharacter("gu_chen", 20)).doReturn(flowOf(listOf(long)))
+        assertEquals("助手：" + "😀".repeat(2046), manager.buildSnapshot("gu_chen").recentContext)
     }
 
     @Test
@@ -77,6 +91,19 @@ class MemoryManagerTest {
         assertEquals("（暂无对话历史）", snapshot.recentContext)
         assertEquals("（暂无用户画像）", snapshot.userProfile)
         assertEquals("（暂无关键事件）", snapshot.keyEvents)
+    }
+
+    @Test
+    fun `disliked items leave the current character profile without losing other preferences`() = runTest {
+        val manager = MemoryManager(userProfileDao, keyEventDao, chatMessageDao, ProfileExtractor(), Dispatchers.Unconfined)
+        whenever(userProfileDao.getByCharacter("other")).doReturn(
+            UserProfileEntity(characterCode = "other", interests = """["咖啡","绿茶"]""", affectionLevel = 100)
+        )
+        assertEquals(100, manager.updateProfile("我不喜欢喝咖啡，喜欢奶茶", "other"))
+        val updated = argumentCaptor<UserProfileEntity>()
+        verify(userProfileDao).insertOrUpdate(updated.capture())
+        assertEquals("other", updated.firstValue.characterCode)
+        assertEquals("""["绿茶","奶茶"]""", updated.firstValue.interests)
     }
 
     @Test

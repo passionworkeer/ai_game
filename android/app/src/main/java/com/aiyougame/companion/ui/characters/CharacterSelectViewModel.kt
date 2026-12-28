@@ -38,7 +38,19 @@ class CharacterSelectViewModel @Inject constructor(
     private val _selectedCharacter = MutableStateFlow<CharacterDto?>(null)
     val selectedCharacter: StateFlow<CharacterDto?> = _selectedCharacter.asStateFlow()
 
+    private var returningFromPurchase = false
+
     init {
+        loadCharacters()
+    }
+
+    fun onPurchaseOpened() {
+        returningFromPurchase = true
+    }
+
+    fun onScreenResumed() {
+        if (!returningFromPurchase) return
+        returningFromPurchase = false
         loadCharacters()
     }
 

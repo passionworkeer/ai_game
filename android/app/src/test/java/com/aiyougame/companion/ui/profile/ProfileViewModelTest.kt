@@ -3,6 +3,7 @@ package com.aiyougame.companion.ui.profile
 import com.aiyougame.companion.data.model.KeyEventDto
 import com.aiyougame.companion.data.model.ProfileJson
 import com.aiyougame.companion.data.model.SyncProfileResponse
+import com.aiyougame.companion.data.model.SyncProfileUpdateResponse
 import com.aiyougame.companion.data.repository.SyncRepository
 import com.aiyougame.companion.data.prefs.TokenManager
 import com.aiyougame.companion.ui.profile.ProfileViewModel.ProfileUiState
@@ -12,7 +13,6 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.*
 import org.junit.Before
 import org.junit.After
-import org.junit.Ignore
 import kotlin.test.*
 import kotlinx.coroutines.test.advanceUntilIdle
 
@@ -105,12 +105,7 @@ class ProfileViewModelTest {
     fun `updateNickname calls repository and reloads on success`() = runTest {
         coEvery { tokenManager.getUserId() } returns "user-123"
         coEvery { syncRepository.updateProfile(nickname = eq("新昵称"), profileJson = null) } returns Result.success(
-            SyncProfileResponse(
-                nickname = "新昵称",
-                profileJson = ProfileJson(null, null, null, null),
-                keyEvents = emptyList(),
-                updatedAt = System.currentTimeMillis()
-            )
+            SyncProfileUpdateResponse(updatedAt = 1234L)
         )
         coEvery { syncRepository.getProfile() } returns Result.success(
             SyncProfileResponse(
@@ -141,7 +136,6 @@ class ProfileViewModelTest {
         advanceUntilIdle()
     }
 
-    @Ignore("TokenManager is @Singleton — mocking companion method requires mockkStatic; deferred")
     @Test
     fun `loadProfile emits Error when getUserId returns null`() = runTest {
         val nullTokenManager = mockk<TokenManager>()

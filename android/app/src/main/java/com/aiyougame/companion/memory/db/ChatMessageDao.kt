@@ -15,10 +15,10 @@ interface ChatMessageDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(message: ChatMessageEntity): Long
 
-    @Query("SELECT * FROM chat_history WHERE characterCode = :characterCode ORDER BY timestamp ASC LIMIT :limit")
+    @Query("SELECT * FROM chat_history WHERE characterCode = :characterCode ORDER BY timestamp ASC, msgId ASC LIMIT :limit")
     fun queryByCharacter(characterCode: String, limit: Int = 100): Flow<List<ChatMessageEntity>>
 
-    @Query("SELECT * FROM chat_history WHERE characterCode = :characterCode ORDER BY timestamp DESC LIMIT :limit")
+    @Query("SELECT * FROM chat_history WHERE characterCode = :characterCode ORDER BY timestamp DESC, msgId DESC LIMIT :limit")
     fun queryRecentByCharacter(characterCode: String, limit: Int = 50): Flow<List<ChatMessageEntity>>
 
     @Query("DELETE FROM chat_history WHERE characterCode = :characterCode")

@@ -18,6 +18,18 @@ ksp {
     }
 }
 
+// The default HTTP demo works on the emulator without NDK or native submodules.
+// Opt into JNI for llama.cpp or for local Whisper alongside Ollama.
+val useOllama = providers.gradleProperty("ollamaEnabled").orElse("true").get().toBooleanStrict()
+val buildNative = !useOllama || providers.gradleProperty("buildNative").orElse("false").get().toBooleanStrict()
+
+// Keep unencrypted demo traffic restricted to the hosts already allowed
+// by network_security_config.xml. A physical device can use adb reverse.
+val demoHost = providers.gradleProperty("demoHost").orElse("10.0.2.2").get()
+require(demoHost in setOf("10.0.2.2", "127.0.0.1", "localhost")) { "Use a loopback or emulator host" }
+val ollamaModel = providers.gradleProperty("ollamaModel").orElse("gemma-4-e2b-uncensored").get()
+require(ollamaModel.matches(Regex("[A-Za-z0-9._:/-]+"))) { "Invalid Ollama model name" }
+
 android {
     namespace = "com.aiyougame.companion"
     compileSdk = 34
@@ -34,20 +46,38 @@ android {
             useSupportLibrary = true
         }
 
-        // ── Native build: llama.cpp JNI ────────────────────────
-        externalNativeBuild {
-            cmake {
-                arguments += listOf("-DANDROID_STL=c++_shared")
+        buildConfigField("String", "API_BASE_URL", "\"http://$demoHost:3000/api/v1/\"")
+        buildConfigField("String", "OLLAMA_URL", "\"http://$demoHost:11434\"")
+        buildConfigField("String", "OLLAMA_MODEL", "\"$ollamaModel\"")
+        buildConfigField("Boolean", "OLLAMA_ENABLED", useOllama.toString())
+        buildConfigField("Boolean", "NATIVE_ENABLED", buildNative.toString())
+
+        if (buildNative) {
+            externalNativeBuild {
+                cmake {
+                    arguments += listOf("-DANDROID_STL=c++_shared")
+                }
             }
-        }
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            ndk {
+                abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            }
         }
     }
 
-    externalNativeBuild {
-        cmake {
-            path = file("src/main/cpp/CMakeLists.txt")
+    // The HTTP demo contains no microphone acquisition code or permission.
+    sourceSets.getByName("main").java.srcDir(if (buildNative) "src/native/java" else "src/http/java")
+    if (buildNative) {
+        ndkVersion = "27.1.12297006"
+        // Only explicit JNI builds support microphone input. Keep the HTTP
+        // demo free of audio permissions, including its generated APK.
+        for (variant in listOf("debug", "release")) {
+            sourceSets.getByName(variant).manifest.srcFile("src/native/AndroidManifest.xml")
+        }
+        externalNativeBuild {
+            cmake {
+                path = file("src/main/cpp/CMakeLists.txt")
+                version = "3.22.1"
+            }
         }
     }
 
@@ -72,26 +102,10 @@ android {
         buildConfig = true
     }
 
-    // ── Ollama engine (OllamaEngineImpl) ─────────────────────────
-    // Set to true to use Ollama HTTP API instead of native JNI.
-    // When enabled, configure OLLAMA_URL and OLLAMA_MODEL below.
-    val OLLAMA_ENABLED = true
+    // The same Compose assertions run in the JVM and on an optional device.
+    sourceSets.getByName("test").java.srcDir("src/androidTest/java")
+    testOptions.unitTests.isIncludeAndroidResources = true
 
-    if (OLLAMA_ENABLED) {
-        // Android emulator → host Ollama: 10.0.2.2 is emulator's alias for host localhost
-        // Real device on same LAN → replace with your PC's local IP (e.g. 192.168.1.x)
-        defaultConfig {
-            buildConfigField("String", "OLLAMA_URL", "\"http://10.0.2.2:11434\"")
-            buildConfigField("String", "OLLAMA_MODEL", "\"gemma-4-e2b-uncensored\"")
-            buildConfigField("Boolean", "OLLAMA_ENABLED", "true")
-        }
-    } else {
-        defaultConfig {
-            buildConfigField("String", "OLLAMA_URL", "\"http://10.0.2.2:11434\"")
-            buildConfigField("String", "OLLAMA_MODEL", "\"gemma-4-e2b-uncensored\"")
-            buildConfigField("Boolean", "OLLAMA_ENABLED", "false")
-        }
-    }
     composeOptions {
         kotlinCompilerExtensionVersion = "1.5.10"
     }
@@ -142,6 +156,7 @@ dependencies {
 
     // Testing
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
     testImplementation("org.jetbrains.kotlin:kotlin-test-junit:1.9.22")
     testImplementation("org.mockito:mockito-core:5.8.0")
     testImplementation("org.mockito.kotlin:mockito-kotlin:5.2.1")
@@ -157,12 +172,8 @@ dependencies {
     androidTestImplementation("androidx.test.espresso:espresso-core:3.5.1")
     androidTestImplementation(composeBom)
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
-    androidTestImplementation("androidx.hilt:hilt-navigation-testing:1.2.0")
+    testImplementation(composeBom)
+    testImplementation("androidx.compose.ui:ui-test-junit4")
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
-}
-
-// Disable binary result format to avoid Windows file locking issues with Robolectric
-tasks.withType<Test> {
-    // Uses the standard XML reporter instead of binary to avoid Windows file lock issues
 }

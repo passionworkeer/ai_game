@@ -94,6 +94,17 @@ class TokenManagerTest {
     }
 
     @Test
+    fun isLoggedIn_comparesBackendUnixSecondsAndRejectsBlankTokens() {
+        val nowSeconds = System.currentTimeMillis() / 1000
+        tokenManager.saveToken("valid", nowSeconds + 3600, "user")
+        assertTrue(tokenManager.isLoggedIn())
+        tokenManager.saveToken("expired", nowSeconds - 1, "user")
+        assertFalse(tokenManager.isLoggedIn())
+        tokenManager.saveToken("  ", nowSeconds + 3600, "user")
+        assertFalse(tokenManager.isLoggedIn())
+    }
+
+    @Test
     fun isLoggedIn_returnsFalse_whenTokenExpired() {
         val token = "expired-token"
         val expiresAt = System.currentTimeMillis() - 1000 // Past

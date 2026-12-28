@@ -51,5 +51,5 @@ interface AiyougameApi {
     suspend fun updateSyncProfile(
         @Path("userId") userId: String,
         @Body request: SyncProfileRequest
-    ): ApiResponse<SyncProfileResponse>
+    ): ApiResponse<SyncProfileUpdateResponse>
 }

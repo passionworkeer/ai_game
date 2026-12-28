@@ -13,7 +13,7 @@ describe('PurchasesService', () => {
   let service: PurchasesService;
   let mockPrisma: {
     character: { findUnique: jest.Mock };
-    purchase: { findUnique: jest.Mock; findMany: jest.Mock; upsert: jest.Mock };
+    purchase: { findUnique: jest.Mock; findMany: jest.Mock; create: jest.Mock; update: jest.Mock };
     user: { findUnique: jest.Mock };
   };
 
@@ -38,7 +38,7 @@ describe('PurchasesService', () => {
   beforeEach(async () => {
     mockPrisma = {
       character: { findUnique: jest.fn() },
-      purchase: { findUnique: jest.fn(), findMany: jest.fn(), upsert: jest.fn() },
+      purchase: { findUnique: jest.fn(), findMany: jest.fn(), create: jest.fn(), update: jest.fn() },
       user: { findUnique: jest.fn() },
     };
 
@@ -137,7 +137,7 @@ describe('PurchasesService', () => {
   // ==================================================================
   describe('verifyPurchase — success path', () => {
     it('should create purchase record when all validations pass (new purchase)', async () => {
-      const upsertedPurchase = {
+      const completedPurchase = {
         id: 'purchase-new-1',
         userId: 'user-123',
         characterId: 'char-1',
@@ -151,7 +151,7 @@ describe('PurchasesService', () => {
 
       mockPrisma.character.findUnique.mockResolvedValue(baseCharacter);
       mockPrisma.purchase.findUnique.mockResolvedValue(null); // no prior purchase
-      mockPrisma.purchase.upsert.mockResolvedValue(upsertedPurchase);
+      mockPrisma.purchase.create.mockResolvedValue(completedPurchase);
 
       const dto: VerifyPurchaseDto = {
         characterId: 'char-1',
@@ -166,11 +166,10 @@ describe('PurchasesService', () => {
       expect(result.purchaseId).toBe('purchase-new-1');
       expect(result.status).toBe('completed');
       expect(result.modelUrl).toBe(baseCharacter.assetsUrl);
-      expect(mockPrisma.purchase.upsert).toHaveBeenCalledWith({
-        where: { userId_characterId: { userId: 'user-123', characterId: 'char-1' } },
-        update: expect.objectContaining({ status: 'completed', amount: 5800 }),
-        create: expect.objectContaining({ userId: 'user-123', characterId: 'char-1', status: 'completed' }),
+      expect(mockPrisma.purchase.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({ userId: 'user-123', characterId: 'char-1', status: 'completed', amount: 5800 }),
       });
+      expect(mockPrisma.purchase.update).not.toHaveBeenCalled();
     });
 
     it('should update existing pending purchase to completed', async () => {
@@ -181,7 +180,7 @@ describe('PurchasesService', () => {
         status: 'pending',
       };
 
-      const upsertedPurchase = {
+      const completedPurchase = {
         id: 'purchase-pending-1',
         userId: 'user-123',
         characterId: 'char-1',
@@ -195,7 +194,7 @@ describe('PurchasesService', () => {
 
       mockPrisma.character.findUnique.mockResolvedValue(baseCharacter);
       mockPrisma.purchase.findUnique.mockResolvedValue(existingPending);
-      mockPrisma.purchase.upsert.mockResolvedValue(upsertedPurchase);
+      mockPrisma.purchase.update.mockResolvedValue(completedPurchase);
 
       const dto: VerifyPurchaseDto = {
         characterId: 'char-1',
@@ -208,12 +207,15 @@ describe('PurchasesService', () => {
       const result = await service.verifyPurchase(dto, mockUser);
 
       expect(result.status).toBe('completed');
-      // upsert should have been called with update path
-      expect(mockPrisma.purchase.upsert).toHaveBeenCalled();
+      expect(mockPrisma.purchase.update).toHaveBeenCalledWith({
+        where: { id: existingPending.id, userId: 'user-123', characterId: 'char-1', status: { not: 'completed' } },
+        data: expect.objectContaining({ status: 'completed', amount: 5800 }),
+      });
+      expect(mockPrisma.purchase.create).not.toHaveBeenCalled();
     });
 
     it('should accept paidAmount greater than character price', async () => {
-      const upsertedPurchase = {
+      const completedPurchase = {
         id: 'purchase-bonus-1',
         userId: 'user-123',
         characterId: 'char-1',
@@ -227,7 +229,7 @@ describe('PurchasesService', () => {
 
       mockPrisma.character.findUnique.mockResolvedValue(baseCharacter);
       mockPrisma.purchase.findUnique.mockResolvedValue(null);
-      mockPrisma.purchase.upsert.mockResolvedValue(upsertedPurchase);
+      mockPrisma.purchase.create.mockResolvedValue(completedPurchase);
 
       const dto: VerifyPurchaseDto = {
         characterId: 'char-1',
@@ -242,7 +244,7 @@ describe('PurchasesService', () => {
     });
 
     it('should handle purchase with no channelOrderId (optional field)', async () => {
-      const upsertedPurchase = {
+      const completedPurchase = {
         id: 'purchase-no-order',
         userId: 'user-123',
         characterId: 'char-1',
@@ -256,7 +258,7 @@ describe('PurchasesService', () => {
 
       mockPrisma.character.findUnique.mockResolvedValue(baseCharacter);
       mockPrisma.purchase.findUnique.mockResolvedValue(null);
-      mockPrisma.purchase.upsert.mockResolvedValue(upsertedPurchase);
+      mockPrisma.purchase.create.mockResolvedValue(completedPurchase);
 
       const dto: VerifyPurchaseDto = {
         characterId: 'char-1',
@@ -272,7 +274,7 @@ describe('PurchasesService', () => {
     });
 
     it('should accept signature field (Phase 1 skip validation)', async () => {
-      const upsertedPurchase = {
+      const completedPurchase = {
         id: 'purchase-sig',
         userId: 'user-123',
         characterId: 'char-1',
@@ -286,7 +288,7 @@ describe('PurchasesService', () => {
 
       mockPrisma.character.findUnique.mockResolvedValue(baseCharacter);
       mockPrisma.purchase.findUnique.mockResolvedValue(null);
-      mockPrisma.purchase.upsert.mockResolvedValue(upsertedPurchase);
+      mockPrisma.purchase.create.mockResolvedValue(completedPurchase);
 
       const dto: VerifyPurchaseDto = {
         characterId: 'char-1',

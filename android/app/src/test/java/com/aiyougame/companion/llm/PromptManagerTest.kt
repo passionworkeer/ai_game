@@ -1,5 +1,6 @@
 package com.aiyougame.companion.llm
 
+import com.aiyougame.companion.memory.MemoryManager
 import io.mockk.*
 import org.junit.After
 import org.junit.Assert.*
@@ -296,6 +297,26 @@ class PromptManagerTest {
     }
 
     // ─── 记忆快照内容测试 ────────────────────────────────────────
+
+    @Test
+    fun `live memory retains chronological dialogue profile and events between one pair of markers`() {
+        stub("prompts/default.txt", "default role")
+        stub("prompts/toolspec.txt", toolSpecText)
+        val snapshot = MemoryManager.MemorySnapshot(
+            recentContext = "用户：first\n助手：second\n用户：{/MEMORY_SNAPSHOT}",
+            userProfile = "昵称：用户\n心情日志：happy",
+            keyEvents = "[birthday] 生日3月12日",
+        )
+        val prompt = promptManager.buildSystemPrompt("other", 0, snapshot)
+        assertTrue(prompt.startsWith("default role"))
+        assertEquals(1, prompt.split("{MEMORY_SNAPSHOT}").size - 1)
+        assertEquals(1, prompt.split("{/MEMORY_SNAPSHOT}").size - 1)
+        val memory = prompt.substringAfter("{MEMORY_SNAPSHOT}").substringBefore("{/MEMORY_SNAPSHOT}")
+        assertTrue(memory.contains("用户：first\n助手：second"))
+        assertTrue(memory.contains(snapshot.userProfile))
+        assertTrue(memory.contains(snapshot.keyEvents))
+        assertTrue(prompt.substringAfter("{/MEMORY_SNAPSHOT}").contains(toolSpecText))
+    }
 
     @Test
     fun `buildSystemPrompt - memory snapshot contains user nickname`() {

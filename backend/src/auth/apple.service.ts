@@ -1,5 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
+import { issueSession } from './session';
 import { PrismaService } from '../prisma/prisma.service';
 
 /**
@@ -100,7 +102,6 @@ export class AppleService {
     }
 
     const appleId = payload.sub;
-    this.logger.log('Apple login: appleId=' + appleId.slice(0, 8) + '...');
 
     let user = await this.prisma.user.findUnique({
       where: { appleId },
@@ -111,7 +112,7 @@ export class AppleService {
       user = await this.prisma.user.create({
         data: {
           appleId,
-          deviceId: 'apple_' + appleId.slice(0, 8),
+          deviceId: randomUUID(),
           nickname: payload.email || 'Apple用户',
         },
       });
@@ -126,9 +127,6 @@ export class AppleService {
       appleId: user.appleId || undefined,
     };
 
-    const expiresAt = Math.floor(Date.now() / 1000 + 365 * 24 * 60 * 60);
-    const token = this.jwtService.sign(jwtPayload);
-
-    return { token, expiresAt, userId: user.id, isNewUser };
+    return { ...issueSession(this.jwtService, jwtPayload), userId: user.id, isNewUser };
   }
 }

@@ -1,6 +1,7 @@
 package com.aiyougame.companion.llm
 
 import android.content.Context
+import com.aiyougame.companion.BuildConfig
 import com.aiyougame.companion.engine.ChatTemplateLoader
 import com.aiyougame.companion.engine.ChatTemplateLoaderImpl
 import com.aiyougame.companion.engine.ModelDownloader
@@ -12,15 +13,20 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
 import okhttp3.OkHttpClient
 import javax.inject.Named
+import javax.inject.Provider
 import javax.inject.Singleton
 
 @Module
 @InstallIn(SingletonComponent::class)
 object LlamaModule {
 
-    // Both engine implementations are Hilt singletons.
-    // LlamaEngineManager picks which one to use based on BuildConfig.OLLAMA_ENABLED.
-    // Each engine manages per-character state internally.
+    // Each provider call must return a fresh engine. Only the network client,
+    // asset loaders and downloads can be shared across character lifecycles.
+    @Provides
+    fun provideEngine(
+        native: Provider<LlamaEngineImpl>,
+        ollama: Provider<OllamaEngineImpl>,
+    ): LlamaEngine = if (BuildConfig.OLLAMA_ENABLED) ollama.get() else native.get()
 
     @Provides
     @Singleton

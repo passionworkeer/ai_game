@@ -54,4 +54,8 @@ export class MergeAccountDto {
   @IsString()
   @IsIn(['phone', 'apple'])
   targetType!: 'phone' | 'apple';
+
+  @IsString()
+  @Length(1, 4096)
+  targetToken!: string;  // 已完成目标账号登录后由本服务签发
 }

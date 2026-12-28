@@ -3,16 +3,19 @@ cmake_minimum_required(VERSION 3.22.1)
 project(llama_jni)
 
 # ── llama.cpp submodule ────────────────────────────────────────
-# Source: E:/desktop/ai_game/android/app/src/main/cpp/llama.cpp/
 set(LLAMA_DIR ${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp)
 
 # ── whisper.cpp ───────────────────────────────────────────────
-# Source: E:/desktop/ai_game/android/app/src/main/cpp/whisper.cpp/
 set(WHisper_DIR ${CMAKE_CURRENT_SOURCE_DIR}/whisper.cpp)
 
 # ── Common Android settings ───────────────────────────────────
-set(ANDROID_PLATFORM android-24)
-set(ANDROID_STL            c++_shared)
+# Gradle supplies the Android API level and STL. AGP can invoke Ninja
+# directly, so honor an explicit parallelism limit for its C++ jobs too.
+if(CMAKE_GENERATOR MATCHES "Ninja" AND "$ENV{CMAKE_BUILD_PARALLEL_LEVEL}" MATCHES "^[1-9][0-9]*$")
+    set_property(GLOBAL APPEND PROPERTY JOB_POOLS companion_build=$ENV{CMAKE_BUILD_PARALLEL_LEVEL})
+    set(CMAKE_JOB_POOL_COMPILE companion_build)
+    set(CMAKE_JOB_POOL_LINK companion_build)
+endif()
 
 # ══════════════════════════════════════════════════════════════
 # Build llama.cpp — defines `llama` and `ggml` targets
@@ -56,6 +59,7 @@ add_library(llama_jni SHARED
     llama_jni.cpp
     ${LLAMA_DIR}/tools/mtmd/clip.cpp
     ${LLAMA_DIR}/tools/mtmd/mtmd.cpp
+    ${LLAMA_DIR}/tools/mtmd/mtmd-helper.cpp
     ${LLAMA_DIR}/tools/mtmd/mtmd-image.cpp
     ${LLAMA_DIR}/tools/mtmd/mtmd-audio.cpp
     ${LLAMA_DIR}/tools/mtmd/models/cogvlm.cpp
@@ -82,12 +86,14 @@ add_library(llama_jni SHARED
     ${LLAMA_DIR}/tools/mtmd/models/whisper-enc.cpp
     ${LLAMA_DIR}/tools/mtmd/models/youtuvl.cpp
 )
+target_compile_features(llama_jni PRIVATE cxx_std_17)
 target_include_directories(llama_jni PRIVATE
     ${LLAMA_DIR}/include
     ${LLAMA_DIR}/src
     ${LLAMA_DIR}/common
     ${LLAMA_DIR}/tools/mtmd
     ${LLAMA_DIR}/tools/mtmd/models
+    ${LLAMA_DIR}/vendor
     ${LLAMA_DIR}/vendor/stb
 )
 target_link_libraries(llama_jni

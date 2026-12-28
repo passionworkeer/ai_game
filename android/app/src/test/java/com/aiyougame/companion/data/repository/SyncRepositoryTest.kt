@@ -4,6 +4,10 @@ import com.aiyougame.companion.data.api.AiyougameApi
 import com.aiyougame.companion.data.model.*
 import com.aiyougame.companion.data.prefs.TokenManager
 import io.mockk.*
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import retrofit2.Retrofit
+import retrofit2.converter.gson.GsonConverterFactory
 import kotlinx.coroutines.test.runTest
 import org.junit.Before
 import org.junit.Test
@@ -84,35 +88,33 @@ class SyncRepositoryTest {
     }
 
     @Test
-    fun `updateProfile returns success with updated data`() = runTest {
-        val userId = "user-123"
-        every { mockTokenManager.getUserId() } returns userId
-        coEvery { mockApi.updateSyncProfile(eq(userId), any()) } returns ApiResponse(
-            success = true,
-            data = SyncProfileResponse(
-                nickname = "NewNick",
-                profileJson = ProfileJson(
-                    likes = listOf("coding"),
-                    dislikes = null,
-                    currentMood = "excited",
-                    importantDates = null
-                ),
-                keyEvents = emptyList(),
-                updatedAt = System.currentTimeMillis()
-            ),
-            error = null
+    fun `updateProfile sends the requested fields and returns only a timestamp receipt`() = runTest {
+        every { mockTokenManager.getUserId() } returns "user-123"
+        val profile = ProfileJson(listOf("coding"), null, "excited", null)
+        coEvery { mockApi.updateSyncProfile("user-123", any()) } returns ApiResponse(
+            success = true, data = SyncProfileUpdateResponse(1234L), error = null
         )
-
-        val result = repository.updateProfile("NewNick", ProfileJson(
-            likes = listOf("coding"),
-            dislikes = null,
-            currentMood = "excited",
-            importantDates = null
-        ))
-
+        val result = repository.updateProfile("NewNick", profile)
         assertTrue(result.isSuccess)
-        assertEquals("NewNick", result.getOrNull()?.nickname)
-        assertEquals("excited", result.getOrNull()?.profileJson?.currentMood)
+        assertEquals(1234L, result.getOrThrow().updatedAt)
+        coVerify { mockApi.updateSyncProfile("user-123", SyncProfileRequest("NewNick", profile)) }
+    }
+
+    @Test
+    fun `Retrofit decodes the actual POST sync response without assuming GET fields`() = runTest {
+        every { mockTokenManager.getUserId() } returns "fixture"
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""{"success":true,"data":{"updatedAt":1719840000000}}"""))
+            val client = Retrofit.Builder().baseUrl(server.url("/api/v1/"))
+                .addConverterFactory(GsonConverterFactory.create()).build()
+                .create(AiyougameApi::class.java)
+            val result = SyncRepository(client, mockTokenManager).updateProfile("NewNick", null)
+            assertEquals(1719840000000L, result.getOrThrow().updatedAt)
+            val request = server.takeRequest()
+            assertEquals("POST", request.method)
+            assertEquals("/api/v1/sync/fixture", request.path)
+            assertEquals("""{"nickname":"NewNick"}""", request.body.readUtf8())
+        }
     }
 
     @Test
@@ -142,12 +144,7 @@ class SyncRepositoryTest {
         every { mockTokenManager.getUserId() } returns userId
         coEvery { mockApi.updateSyncProfile(eq(userId), any()) } returns ApiResponse(
             success = true,
-            data = SyncProfileResponse(
-                nickname = "ExistingNick",
-                profileJson = ProfileJson(null, null, null, null),
-                keyEvents = emptyList(),
-                updatedAt = System.currentTimeMillis()
-            ),
+            data = SyncProfileUpdateResponse(1234L),
             error = null
         )
 

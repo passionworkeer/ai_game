@@ -1,5 +1,7 @@
 package com.aiyougame.companion.memory
 
+import org.json.JSONArray
+import org.json.JSONException
 import javax.inject.Inject
 
 data class ProfileExtraction(
@@ -18,23 +20,21 @@ data class KeyEventData(
 
 class ProfileExtractor @Inject constructor() {
 
-    // ── compiled once at class-load time ──────────────────────────────────────
-    private val nicknamePatterns = listOf(
-        Regex("""(?:叫我|名字是|叫|喊).{0,8}?([\u4e00-\u9fa5a-zA-Z0-9]{2,10}?)(?:宝|贝|猪|狗|猫)"""),
-        Regex("""([\u4e00-\u9fa5a-zA-Z0-9]{2,10}?)(?:宝|贝|猪|狗|猫)"""),
-        Regex("""(?:叫我|名字是|叫|喊).*?([\u4e00-\u9fa5a-zA-Z0-9]{2,10}?)$"""),
+    // Require an explicit introduction. A reference to a pet or a nickname
+    // inside an unrelated sentence must not permanently rename the user.
+    private val nicknamePattern = Regex(
+        """(?:叫我|名字是|我叫|喊我)\s*([\u4e00-\u9fa5a-zA-Z0-9]{2,10}?)(?:宝|贝|猪|狗|猫)?(?=$|[，,。！？\s])"""
     )
-    private val likePatterns = listOf(
-        Regex("""喜欢(?:吃|喝|玩|听|看)?.{0,15}?([\u4e00-\u9fa5a-zA-Z0-9，,。]+)"""),
-        Regex("""(?:爱|最爱)(?:吃|喝|玩|听|看).{0,15}?([\u4e00-\u9fa5a-zA-Z0-9，,。]+)"""),
+    private val preference = Regex(
+        """(不喜欢|不爱|讨厌|厌恶|喜欢|最爱|爱(?=[吃喝玩听看]))(?:吃|喝|玩|听|看)?\s*([\u4e00-\u9fa5a-zA-Z0-9]+)"""
     )
-    private val dislikePatterns = listOf(
-        Regex("""讨厌.{0,5}?([\u4e00-\u9fa5a-zA-Z0-9，,。]+)"""),
-        Regex("""不喜欢.{0,10}?([\u4e00-\u9fa5a-zA-Z0-9，,。]+)"""),
-        Regex("""厌恶.{0,5}?([\u4e00-\u9fa5a-zA-Z0-9，,。]+)"""),
-    )
+    private val negative = setOf("不喜欢", "不爱", "讨厌", "厌恶")
+    private val clauses = Regex("""[，。！？；;!\n]""")
     // longest-key first so compound phrases are matched before single chars
     private val moodMap: List<Pair<String, String>> = listOf(
+        "不开心" to "sad",
+        "不高兴" to "sad",
+        "心情不好" to "sad",
         "压力大" to "stressed",
         "烦死了" to "stressed",
         "超好"   to "happy",
@@ -47,64 +47,40 @@ class ProfileExtractor @Inject constructor() {
         "郁闷"   to "sad",
         "生气"   to "angry",
         "愤怒"   to "angry",
-        "好"     to "happy",
         "累"     to "stressed",
     )
     // birthday: two patterns - one with date number, one for bare "生日"
     private val birthdayPattern = Regex(
-        """生日[的说是在,，\s]*([0-9零一二三四五六七八九十]{1,10}[月日号])"""
+        """生日[的说是在,，\s]*([0-9零一二三四五六七八九十]{1,10}(?:月[0-9零一二三四五六七八九十]{1,3}[日号]?|[月日号]))"""
     )
     private val birthdayBarePattern = Regex("""生日""")
-    private val promisePattern  = Regex("""(?:我们?|咱们)?[约好定排].{0,10}?([^\n，。！？]{2,20})""")
+    private val promisePattern  = Regex("""(?:约好|约定|说好|定好|安排好)([^\n，。！？]{2,20})""")
     private val activityPattern  = Regex("""(?:昨天|前天|上周).{0,5}?(?:看|去|吃|玩).{0,15}?([^\n，。！？]{2,20})""")
-    private val jsonItemRegex   = Regex("""\"([^\"]+)\"""")
 
-    /**
-     * Parse a JSON array string like `["奶茶", "火锅"]` into a list of strings.
-     */
-    fun parseJsonArray(json: String): List<String> {
-        if (json.isBlank() || json == "[]") return emptyList()
-        return jsonItemRegex.findAll(json)
-            .map { it.groupValues[1] }
-            .filter { it.isNotBlank() }
-            .toList()
-    }
-
-    /**
-     * Split a raw matched string by Chinese/full-width punctuation,
-     * strip punctuation/whitespace from each token, and return non-blank ones.
-     */
-    private fun splitItems(raw: String): List<String> {
-        val tokens = raw.split("，", "，", "。")
-        return tokens
-            .map { it.trim().filter { c -> c !in "，。　 \\t\n" } }
-            .filter { it.isNotEmpty() }
+    fun parseJsonArray(json: String): List<String> = try {
+        val array = JSONArray(json)
+        (0 until array.length()).mapNotNull { index ->
+            (array.opt(index) as? String)?.takeIf { it.isNotBlank() }
+        }
+    } catch (_: JSONException) {
+        emptyList()
     }
 
     fun extract(text: String): ProfileExtraction {
-        // ── nickname ──────────────────────────────────────────────────────────
-        var nickname: String? = null
-        for (p in nicknamePatterns) {
-            val match = p.find(text)
-            if (match != null) {
-                nickname = match.groupValues[1]
-                break
-            }
-        }
-
-        // ── likes ───────────────────────────────────────────────────────────────
-        val likeItems = mutableListOf<String>()
-        for (p in likePatterns) {
-            for (m in p.findAll(text)) {
-                likeItems.addAll(splitItems(m.groupValues[1]))
-            }
-        }
-
-        // ── dislikes ───────────────────────────────────────────────────────────
-        val dislikeItems = mutableListOf<String>()
-        for (p in dislikePatterns) {
-            for (m in p.findAll(text)) {
-                dislikeItems.addAll(splitItems(m.groupValues[1]))
+        val nickname = nicknamePattern.find(text)?.groupValues?.get(1)
+        val likeItems = linkedSetOf<String>()
+        val dislikeItems = linkedSetOf<String>()
+        for (clause in text.split(clauses)) {
+            var previous: MutableSet<String>? = null
+            for (part in clause.split(',', '、')) {
+                val match = preference.find(part)
+                if (match != null) {
+                    previous = if (match.groupValues[1] in negative) dislikeItems else likeItems
+                    previous.add(match.groupValues[2])
+                } else {
+                    val item = part.trim()
+                    if (item.isNotBlank() && item.all(Char::isLetterOrDigit)) previous?.add(item)
+                }
             }
         }
 
@@ -134,10 +110,8 @@ class ProfileExtractor @Inject constructor() {
             }
         }
 
-        val likesJson    = likeItems.distinct().takeIf { it.isNotEmpty() }
-            ?.let { "[" + it.joinToString(",") { "\"$it\"" } + "]" }
-        val dislikesJson = dislikeItems.distinct().takeIf { it.isNotEmpty() }
-            ?.let { "[" + it.joinToString(",") { "\"$it\"" } + "]" }
+        val likesJson = likeItems.takeIf { it.isNotEmpty() }?.let { JSONArray(it).toString() }
+        val dislikesJson = dislikeItems.takeIf { it.isNotEmpty() }?.let { JSONArray(it).toString() }
 
         return ProfileExtraction(
             nickname = nickname,

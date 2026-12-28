@@ -6,6 +6,7 @@
 #include <jni.h>
 #include <llama.h>
 #include <gguf.h>
+#include <algorithm>
 #include <atomic>
 #include <thread>
 #include <mutex>
@@ -21,6 +22,7 @@
 
 // Multimodal (mtmd) support from llama.cpp tools/mtmd
 #include "mtmd.h"
+#include "mtmd-helper.h"
 
 namespace {
 
@@ -46,214 +48,6 @@ std::unordered_map<jlong, LlamaJniContext*>& ctxMap() {
 }
 std::mutex& mapMu() { static std::mutex m; return m; }
 
-// ── mtmd decode helpers (trimmed from tools/mtmd/mtmd-helper.cpp) ─────────────
-// We inline only what we need so we don't depend on external decoders (miniaudio/stb).
-
-struct DecodeEmbdBatch {
-    int n_pos_per_embd;
-    int n_mmproj_embd;
-    std::vector<llama_pos>      pos;
-    std::vector<llama_pos>      pos_view; // used by mrope
-    std::vector<int32_t>        n_seq_id;
-    std::vector<llama_seq_id>   seq_id_0;
-    std::vector<llama_seq_id *> seq_ids;
-    std::vector<int8_t>         logits;
-    llama_batch batch;
-
-    DecodeEmbdBatch(float * embd, int32_t n_tokens, int n_pos_per_embd, int n_mmproj_embd)
-        : n_pos_per_embd(n_pos_per_embd), n_mmproj_embd(n_mmproj_embd) {
-        pos     .resize(n_tokens * n_pos_per_embd);
-        n_seq_id.resize(n_tokens);
-        seq_ids .resize(n_tokens + 1);
-        logits  .resize(n_tokens);
-        seq_id_0.resize(1);
-        seq_ids[n_tokens] = nullptr;
-        batch = {
-            /*n_tokens       =*/ n_tokens,
-            /*tokens         =*/ nullptr,
-            /*embd           =*/ embd,
-            /*pos            =*/ pos.data(),
-            /*n_seq_id       =*/ n_seq_id.data(),
-            /*seq_id         =*/ seq_ids.data(),
-            /*logits         =*/ logits.data(),
-        };
-    }
-
-    void set_position_normal(llama_pos pos_0, llama_seq_id seq_id) {
-        seq_id_0[0] = seq_id;
-        for (int i = 0; i < batch.n_tokens; i++) {
-            batch.pos     [i] = pos_0 + i;
-            batch.n_seq_id[i] = 1;
-            batch.seq_id  [i] = seq_id_0.data();
-            batch.logits  [i] = false;
-        }
-    }
-
-    void set_position_mrope_2d(llama_pos pos_0, int nx, int ny, llama_seq_id seq_id) {
-        // M-RoPE layout: 4 * n_tokens positions
-        seq_id_0[0] = seq_id;
-        for (int y = 0; y < ny; y++) {
-            for (int x = 0; x < nx; x++) {
-                int i = y * nx + x;
-                pos[i                     ] = pos_0;
-                pos[i + batch.n_tokens    ] = pos_0 + y;
-                pos[i + batch.n_tokens * 2] = pos_0 + x;
-                pos[i + batch.n_tokens * 3] = 0;
-            }
-        }
-        for (int i = 0; i < batch.n_tokens; i++) {
-            batch.n_seq_id[i] = 1;
-            batch.seq_id  [i] = seq_id_0.data();
-            batch.logits  [i] = false;
-        }
-    }
-
-    llama_batch get_view(int offset, int n_tokens) {
-        llama_pos * pos_ptr;
-        pos_view.clear();
-        pos_view.reserve(n_tokens * n_pos_per_embd);
-        if (n_pos_per_embd > 1) {
-            for (int i = 0; i < n_pos_per_embd; i++) {
-                size_t src_idx = i * batch.n_tokens + offset;
-                pos_view.insert(pos_view.end(),
-                    pos.data() + src_idx,
-                    pos.data() + src_idx + n_tokens);
-            }
-            pos_ptr = pos_view.data();
-        } else {
-            pos_ptr = pos.data() + offset;
-        }
-        return {
-            /*n_tokens       =*/ n_tokens,
-            /*tokens         =*/ nullptr,
-            /*embd           =*/ batch.embd     + offset * n_mmproj_embd,
-            /*pos            =*/ pos_ptr,
-            /*n_seq_id       =*/ batch.n_seq_id + offset,
-            /*seq_id         =*/ batch.seq_id   + offset,
-            /*logits         =*/ batch.logits   + offset,
-        };
-    }
-};
-
-static int32_t decodeImageChunk(
-        mtmd_context * mctx,
-        llama_context * lctx,
-        const mtmd_input_chunk * chunk,
-        float * encoded_embd,
-        llama_pos n_past,
-        llama_seq_id seq_id,
-        int32_t n_batch,
-        llama_pos * new_n_past) {
-    const llama_model * model = llama_get_model(lctx);
-    const int n_mmproj_embd = llama_model_n_embd_inp(model);
-    const int n_pos_per_embd = mtmd_decode_use_mrope(mctx) ? 4 : 1;
-    const int32_t n_tokens = (int32_t)mtmd_input_chunk_get_n_tokens(chunk);
-    if (n_tokens <= 0) return 1;
-
-    DecodeEmbdBatch beb(encoded_embd, n_tokens, n_pos_per_embd, n_mmproj_embd);
-
-    if (mtmd_decode_use_mrope(mctx)) {
-        const auto image_tokens = mtmd_input_chunk_get_tokens_image(chunk);
-        if (!image_tokens) return 1;
-        const int nx = (int)mtmd_image_tokens_get_nx(image_tokens);
-        const int ny = (int)mtmd_image_tokens_get_ny(image_tokens);
-        beb.set_position_mrope_2d(n_past, nx, ny, seq_id);
-    } else {
-        beb.set_position_normal(n_past, seq_id);
-    }
-
-    if (mtmd_decode_use_non_causal(mctx)) {
-        llama_set_causal_attn(lctx, false);
-    }
-
-    int32_t i_batch = 0;
-    const int32_t n_img_batches = (n_tokens + n_batch - 1) / n_batch;
-    while (i_batch < n_img_batches) {
-        const int pos_offset = i_batch * n_batch;
-        const int n_tokens_batch = std::min(n_batch, n_tokens - pos_offset);
-        llama_batch view = beb.get_view(pos_offset, n_tokens_batch);
-        if (llama_decode(lctx, view) != 0) {
-            if (mtmd_decode_use_non_causal(mctx)) {
-                llama_set_causal_attn(lctx, true);
-            }
-            return 1;
-        }
-        i_batch++;
-    }
-
-    n_past += (llama_pos)mtmd_input_chunk_get_n_pos(chunk);
-    *new_n_past = n_past;
-
-    if (mtmd_decode_use_non_causal(mctx)) {
-        llama_set_causal_attn(lctx, true);
-    }
-    return 0;
-}
-
-static int32_t evalChunks(
-        mtmd_context * mctx,
-        llama_context * lctx,
-        const mtmd_input_chunks * chunks,
-        llama_pos n_past,
-        llama_seq_id seq_id,
-        int32_t n_batch,
-        llama_pos * new_n_past) {
-    llama_batch text_batch = llama_batch_init(n_batch, 0, 1);
-
-    const size_t n_chunks = mtmd_input_chunks_size(chunks);
-    for (size_t i = 0; i < n_chunks; i++) {
-        const mtmd_input_chunk * chunk = mtmd_input_chunks_get(chunks, i);
-        const auto t = mtmd_input_chunk_get_type(chunk);
-        if (t == MTMD_INPUT_CHUNK_TYPE_TEXT) {
-            size_t n_tokens = 0;
-            const llama_token * toks = mtmd_input_chunk_get_tokens_text(chunk, &n_tokens);
-            size_t k = 0;
-            while (k < n_tokens) {
-                const int32_t n = (int32_t)std::min((size_t)n_batch, n_tokens - k);
-                // fill batch
-                text_batch.n_tokens = n;
-                text_batch.token = (llama_token *)(toks + k);
-                for (int32_t j = 0; j < n; j++) {
-                    text_batch.pos[j] = n_past + (llama_pos)j;
-                    text_batch.n_seq_id[j] = 1;
-                    text_batch.seq_id[j][0] = seq_id;
-                    text_batch.logits[j] = false;
-                }
-                if (llama_decode(lctx, text_batch) != 0) {
-                    llama_batch_free(text_batch);
-                    return 1;
-                }
-                n_past += (llama_pos)n;
-                k += (size_t)n;
-            }
-        } else if (t == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
-            if (mtmd_encode_chunk(mctx, chunk) != 0) {
-                llama_batch_free(text_batch);
-                return 1;
-            }
-            float * embd = mtmd_get_output_embd(mctx);
-            if (!embd) {
-                llama_batch_free(text_batch);
-                return 1;
-            }
-            llama_pos np = 0;
-            if (decodeImageChunk(mctx, lctx, chunk, embd, n_past, seq_id, n_batch, &np) != 0) {
-                llama_batch_free(text_batch);
-                return 1;
-            }
-            n_past = np;
-        } else {
-            // audio not supported in this app path
-            llama_batch_free(text_batch);
-            return 1;
-        }
-    }
-
-    llama_batch_free(text_batch);
-    *new_n_past = n_past;
-    return 0;
-}
-
 // Read chat_template from GGUF metadata using gguf_init_from_file(params)
 std::string readChatTemplate(const char* path) {
     struct gguf_init_params params = {};
@@ -276,33 +70,86 @@ std::string readChatTemplate(const char* path) {
 std::vector<llama_token> tokenizeWithVocab(const llama_vocab* vocab, const std::string& text) {
     std::vector<llama_token> result;
     int n = llama_tokenize(vocab, text.c_str(), (int)text.size(), nullptr, 0, true, true);
-    if (n <= 0) return result;
-    result.resize(n);
-    llama_tokenize(vocab, text.c_str(), (int)text.size(), result.data(), n, true, true);
+    // With zero capacity, the pinned API returns minus the required size.
+    if (n >= 0 || n == INT32_MIN) return result;
+    result.resize(-n);
+    int count = llama_tokenize(vocab, text.c_str(), (int)text.size(), result.data(), -n, true, true);
+    if (count <= 0) return {};
+    result.resize(count);
     return result;
 }
 
-// Convert token → text piece using llama_token_to_piece(vocab, ...)
-bool tokenToPiece(const llama_vocab* vocab, llama_token tok, std::string& out) {
-    char buf[256];
-    int n = llama_token_to_piece(vocab, tok, buf, sizeof(buf) - 1, 0, true);
-    if (n > 0) { out.assign(buf, n); return true; }
-    return false;
+// Token fragments are raw UTF-8 bytes, which need not be whole code points.
+// NewStringUTF expects modified UTF-8 and cannot preserve arbitrary fragments.
+bool emitToken(JNIEnv * env, jobject callback, jmethodID method, const llama_vocab* vocab, llama_token tok) {
+    char small[256];
+    char * data = small;
+    std::vector<char> large;
+    int n = llama_token_to_piece(vocab, tok, small, sizeof(small), 0, true);
+    if (n < 0 && n != INT32_MIN) {
+        large.resize(-n);
+        data = large.data();
+        n = llama_token_to_piece(vocab, tok, data, (int)large.size(), 0, true);
+    }
+    if (n <= 0) return n == 0;
+    jbyteArray bytes = env->NewByteArray(n);
+    if (bytes) {
+        env->SetByteArrayRegion(bytes, 0, n, reinterpret_cast<const jbyte *>(data));
+        if (!env->ExceptionCheck()) env->CallVoidMethod(callback, method, bytes);
+        env->DeleteLocalRef(bytes);
+    }
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return false;
+    }
+    return bytes != nullptr;
 }
 
-// Build sampler chain: dist → top-k → top-p → temp → repeat penalty
-llama_sampler* buildSampler(const llama_vocab* vocab) {
+llama_sampler* buildSampler() {
     auto sparams = llama_sampler_chain_default_params();
     sparams.no_perf = true;
     llama_sampler* chain = llama_sampler_chain_init(sparams);
     if (!chain) return nullptr;
-    // no grammar (pass NULL vocab — grammar disabled when grammar_str is NULL)
-    llama_sampler_chain_add(chain, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    llama_sampler_chain_add(chain, llama_sampler_init_penalties(40, 1.1f, 0.0f, 0.0f));
     llama_sampler_chain_add(chain, llama_sampler_init_top_k(40));
     llama_sampler_chain_add(chain, llama_sampler_init_top_p(0.95f, 1));
     llama_sampler_chain_add(chain, llama_sampler_init_temp(0.7f));
-    llama_sampler_chain_add(chain, llama_sampler_init_penalties(40, 1.1f, 0.0f, 0.0f));
+    llama_sampler_chain_add(chain, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
     return chain;
+}
+
+// llama_batch_get_one supplies sequence 0 and automatic positions. Its
+// optional pos / seq_id fields are null, not writable storage.
+bool decodePrompt(LlamaJniContext * ctx, std::vector<llama_token>& tokens) {
+    const size_t limit = llama_n_batch(ctx->ctx);
+    if (limit == 0) return false;
+    for (size_t i = 0; i < tokens.size();) {
+        if (ctx->abort.load()) return false;
+        const int32_t count = (int32_t)std::min(limit, tokens.size() - i);
+        if (llama_decode(ctx->ctx, llama_batch_get_one(tokens.data() + i, count)) != 0) return false;
+        i += count;
+        ctx->n_past += count;
+    }
+    return true;
+}
+
+// Both text and vision generation must report decode errors and cancellation
+// as failures. A partial reply must never be committed as a completed turn.
+bool generateReply(LlamaJniContext * ctx, JNIEnv * env, jobject callback, jmethodID midTok,
+                   int maxTokens) {
+    const llama_vocab* vocab = llama_model_get_vocab(ctx->model);
+    for (int generated = 0; generated < maxTokens; ++generated) {
+        if (ctx->abort.load()) return false;
+        llama_token tok = llama_sampler_sample(ctx->smpl, ctx->ctx, -1);
+        if (llama_vocab_is_eog(vocab, tok) || tok == ctx->id_pad) break;
+        if (ctx->n_past >= ctx->n_ctx || llama_decode(ctx->ctx, llama_batch_get_one(&tok, 1)) != 0) {
+            LOGE("decode failed at token %d", generated);
+            return false;
+        }
+        ++ctx->n_past;
+        if (!emitToken(env, callback, midTok, vocab, tok)) return false;
+    }
+    return !ctx->abort.load();
 }
 
 } // anonymous namespace
@@ -354,7 +201,7 @@ static jlong JNICALL nativeInitEngine(JNIEnv* env, jclass, jstring jModelPath, j
     ctx->ctx = llama_init_from_model(ctx->model, cparams);
     if (!ctx->ctx) {
         LOGE("llama_init_from_model failed");
-        llama_free_model(ctx->model);
+        llama_model_free(ctx->model);
         env->ReleaseStringUTFChars(jModelPath, modelPath);
         if (mmprojPath) env->ReleaseStringUTFChars(jMmprojPath, mmprojPath);
         delete ctx;
@@ -362,11 +209,11 @@ static jlong JNICALL nativeInitEngine(JNIEnv* env, jclass, jstring jModelPath, j
     }
 
     // 4. Build sampler chain
-    ctx->smpl = buildSampler(llama_model_get_vocab(ctx->model));
+    ctx->smpl = buildSampler();
     if (!ctx->smpl) {
         LOGE("sampler chain init failed");
         llama_free(ctx->ctx);
-        llama_free_model(ctx->model);
+        llama_model_free(ctx->model);
         env->ReleaseStringUTFChars(jModelPath, modelPath);
         if (mmprojPath) env->ReleaseStringUTFChars(jMmprojPath, mmprojPath);
         delete ctx;
@@ -404,19 +251,25 @@ static jlong JNICALL nativeInitEngine(JNIEnv* env, jclass, jstring jModelPath, j
     return ptr;
 }
 
+// Calls that start, abort or release a worker are serialized by the Kotlin
+// engine. Join the previous worker before reusing the context, even if its
+// completion callback already reached the UI.
+static void finishWorker(LlamaJniContext* ctx) {
+    if (!ctx->worker) return;
+    ctx->abort.store(true);
+    if (ctx->worker->joinable()) ctx->worker->join();
+    delete ctx->worker;
+    ctx->worker = nullptr;
+}
+
 static void JNICALL nativeFree(JNIEnv*, jclass, jlong jptr) {
     auto* ctx = reinterpret_cast<LlamaJniContext*>(jptr);
     if (!ctx) return;
-    ctx->abort.store(true);
-    if (ctx->worker && ctx->worker->joinable()) {
-        ctx->worker->join();
-        delete ctx->worker;
-        ctx->worker = nullptr;
-    }
+    finishWorker(ctx);
     if (ctx->smpl)  { llama_sampler_free(ctx->smpl);  ctx->smpl  = nullptr; }
     if (ctx->mtmd)  { mtmd_free(ctx->mtmd);           ctx->mtmd  = nullptr; }
     if (ctx->ctx)   { llama_free(ctx->ctx);           ctx->ctx   = nullptr; }
-    if (ctx->model) { llama_free_model(ctx->model);  ctx->model = nullptr; }
+    if (ctx->model) { llama_model_free(ctx->model);  ctx->model = nullptr; }
     { std::lock_guard<std::mutex> lg(mapMu()); ctxMap().erase(jptr); }
     delete ctx;
     LOGI("engine freed");
@@ -430,12 +283,14 @@ static jstring JNICALL nativeGetChatTemplate(JNIEnv* env, jclass, jlong jptr) {
 
 // Inference runs on a background thread; tokens stream back via JNI callback
 static void JNICALL nativeGenerateStream(JNIEnv* env, jclass, jlong jptr,
-                                        jstring jPrompt, jint jMaxTokens, jobject jCallback) {
+                                        jbyteArray jPrompt, jint jMaxTokens, jobject jCallback) {
     auto* ctx = reinterpret_cast<LlamaJniContext*>(jptr);
     if (!ctx) return;
 
-    const char* prompt = env->GetStringUTFChars(jPrompt, nullptr);
-    if (!prompt) return;
+    finishWorker(ctx);
+    std::string prompt(env->GetArrayLength(jPrompt), '\0');
+    env->GetByteArrayRegion(jPrompt, 0, (jsize)prompt.size(), reinterpret_cast<jbyte *>(prompt.data()));
+    if (env->ExceptionCheck()) return;
 
     jobject callback = env->NewGlobalRef(jCallback);
 
@@ -447,7 +302,6 @@ static void JNICALL nativeGenerateStream(JNIEnv* env, jclass, jlong jptr,
     {
         std::lock_guard<std::mutex> lg(ctx->mu);
         if (ctx->running) {
-            env->ReleaseStringUTFChars(jPrompt, prompt);
             env->DeleteGlobalRef(callback);
             return;
         }
@@ -455,9 +309,9 @@ static void JNICALL nativeGenerateStream(JNIEnv* env, jclass, jlong jptr,
         ctx->abort.store(false);
     }
 
-    // Capture thread-safe data: JavaVM*, ctx ptr, prompt chars, maxTokens, callback ref.
+    // Capture thread-safe data: JavaVM*, ctx ptr, owned prompt, maxTokens, callback ref.
     // Do NOT capture 'env' — it is thread-local to the calling thread and invalid here.
-    ctx->worker = new std::thread([jvm, ctx, prompt, jMaxTokens, callback]() {
+    ctx->worker = new std::thread([jvm, ctx, prompt = std::move(prompt), jMaxTokens, callback]() {
         JNIEnv* tenv = nullptr;
         bool attached = false;
         jint stat = jvm->GetEnv((void**)&tenv, JNI_VERSION_1_6);
@@ -476,12 +330,11 @@ static void JNICALL nativeGenerateStream(JNIEnv* env, jclass, jlong jptr,
         }
 
         jclass  cls      = tenv->GetObjectClass(callback);
-        jmethodID midTok  = tenv->GetMethodID(cls, "onToken",  "(Ljava/lang/String;)V");
-        jmethodID midDone = tenv->GetMethodID(cls, "onDone",   "(Ljava/lang/String;)V");
+        jmethodID midTok  = tenv->GetMethodID(cls, "onToken",  "([B)V");
+        jmethodID midDone = tenv->GetMethodID(cls, "onDone",   "()V");
         jmethodID midErr  = tenv->GetMethodID(cls, "onError",  "(Ljava/lang/String;)V");
 
         const llama_vocab* vocab = llama_model_get_vocab(ctx->model);
-        std::string accumulated;
         bool ok = false;
 
         do {
@@ -502,64 +355,20 @@ static void JNICALL nativeGenerateStream(JNIEnv* env, jclass, jlong jptr,
                 break;
             }
 
-            // Pre-fill prompt (batch decode)
-            {
-                llama_batch batch = llama_batch_get_one(promptTokens.data(), (int)promptTokens.size());
-                // set sequence ids
-                for (int i = 0; i < (int)promptTokens.size(); ++i) {
-                    batch.pos[i]        = ctx->n_past + i;
-                    batch.n_seq_id[i]   = 1;
-                    batch.seq_id[i][0]  = 0;
-                }
-                if (llama_decode(ctx->ctx, batch) != 0) {
-                    LOGE("prompt decode failed");
-                    break;
-                }
-                ctx->n_past += (llama_pos)promptTokens.size();
+            if (!decodePrompt(ctx, promptTokens)) {
+                LOGE("prompt decode failed");
+                break;
             }
-
-            // Sampling loop
-            int generated = 0;
-            while (generated < jMaxTokens && !ctx->abort.load()) {
-                llama_token newTok = llama_sampler_sample(ctx->smpl, ctx->ctx, -1);
-
-                if (llama_vocab_is_eog(vocab, newTok) || newTok == ctx->id_pad) {
-                    break;
-                }
-
-                // Decode this token
-                llama_batch batch = llama_batch_get_one(&newTok, 1);
-                batch.pos[0]       = ctx->n_past;
-                batch.n_seq_id[0]  = 1;
-                batch.seq_id[0][0] = 0;
-                if (llama_decode(ctx->ctx, batch) != 0) {
-                    LOGE("decode failed at token %d", generated);
-                    break;
-                }
-                ctx->n_past++;
-
-                // Convert token to text
-                std::string piece;
-                if (tokenToPiece(vocab, newTok, piece)) {
-                    accumulated += piece;
-                    jstring jpiece = tenv->NewStringUTF(piece.c_str());
-                    tenv->CallVoidMethod(callback, midTok, jpiece);
-                    tenv->DeleteLocalRef(jpiece);
-                }
-                generated++;
-            }
-            ok = true;
+            ok = generateReply(ctx, tenv, callback, midTok, jMaxTokens);
         } while (false);
 
-        jstring jout = tenv->NewStringUTF(accumulated.c_str());
         if (ok) {
-            tenv->CallVoidMethod(callback, midDone, jout);
+            tenv->CallVoidMethod(callback, midDone);
         } else {
             jstring jerr = tenv->NewStringUTF("inference error");
             tenv->CallVoidMethod(callback, midErr, jerr);
             tenv->DeleteLocalRef(jerr);
         }
-        tenv->DeleteLocalRef(jout);
         tenv->DeleteGlobalRef(callback);
 
         if (attached) {
@@ -574,24 +383,27 @@ static void JNICALL nativeGenerateStream(JNIEnv* env, jclass, jlong jptr,
         }
     });
 
-    env->ReleaseStringUTFChars(jPrompt, prompt);
 }
 
 // Prompt + one image attachment (RGB bytes) encoded via mtmd.
 static void JNICALL nativeGenerateStreamWithMedia(JNIEnv* env, jclass, jlong jptr,
-                                                 jstring jPrompt, jbyteArray jRgb,
+                                                 jbyteArray jPrompt, jbyteArray jRgb,
                                                  jint jWidth, jint jHeight,
                                                  jint jMaxTokens, jobject jCallback) {
     auto* ctx = reinterpret_cast<LlamaJniContext*>(jptr);
-    if (!ctx || !ctx->mtmd) return;
+    if (!ctx || !ctx->mtmd) {
+        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "Image model unavailable");
+        return;
+    }
 
-    const char* prompt = env->GetStringUTFChars(jPrompt, nullptr);
-    if (!prompt) return;
+    finishWorker(ctx);
+    std::string prompt(env->GetArrayLength(jPrompt), '\0');
+    env->GetByteArrayRegion(jPrompt, 0, (jsize)prompt.size(), reinterpret_cast<jbyte *>(prompt.data()));
+    if (env->ExceptionCheck()) return;
 
     const int width = (int)jWidth;
     const int height = (int)jHeight;
     if (width <= 0 || height <= 0) {
-        env->ReleaseStringUTFChars(jPrompt, prompt);
         return;
     }
 
@@ -599,7 +411,6 @@ static void JNICALL nativeGenerateStreamWithMedia(JNIEnv* env, jclass, jlong jpt
     jbyte* rgbBytes = env->GetByteArrayElements(jRgb, nullptr);
     const int64_t expected = (int64_t)width * (int64_t)height * 3;
     if (!rgbBytes || rgbLen != expected) {
-        env->ReleaseStringUTFChars(jPrompt, prompt);
         if (rgbBytes) env->ReleaseByteArrayElements(jRgb, rgbBytes, JNI_ABORT);
         return;
     }
@@ -612,7 +423,6 @@ static void JNICALL nativeGenerateStreamWithMedia(JNIEnv* env, jclass, jlong jpt
         std::lock_guard<std::mutex> lg(ctx->mu);
         if (ctx->running) {
             env->ReleaseByteArrayElements(jRgb, rgbBytes, JNI_ABORT);
-            env->ReleaseStringUTFChars(jPrompt, prompt);
             env->DeleteGlobalRef(callback);
             return;
         }
@@ -624,7 +434,7 @@ static void JNICALL nativeGenerateStreamWithMedia(JNIEnv* env, jclass, jlong jpt
     std::vector<unsigned char> rgb((unsigned char*)rgbBytes, (unsigned char*)rgbBytes + rgbLen);
     env->ReleaseByteArrayElements(jRgb, rgbBytes, JNI_ABORT);
 
-    ctx->worker = new std::thread([jvm, ctx, prompt, jMaxTokens, callback, width, height, rgb = std::move(rgb)]() mutable {
+    ctx->worker = new std::thread([jvm, ctx, prompt = std::move(prompt), jMaxTokens, callback, width, height, rgb = std::move(rgb)]() mutable {
         JNIEnv* tenv = nullptr;
         bool attached = false;
         jint stat = jvm->GetEnv((void**)&tenv, JNI_VERSION_1_6);
@@ -642,12 +452,10 @@ static void JNICALL nativeGenerateStreamWithMedia(JNIEnv* env, jclass, jlong jpt
         }
 
         jclass  cls      = tenv->GetObjectClass(callback);
-        jmethodID midTok  = tenv->GetMethodID(cls, "onToken",  "(Ljava/lang/String;)V");
-        jmethodID midDone = tenv->GetMethodID(cls, "onDone",   "(Ljava/lang/String;)V");
+        jmethodID midTok  = tenv->GetMethodID(cls, "onToken",  "([B)V");
+        jmethodID midDone = tenv->GetMethodID(cls, "onDone",   "()V");
         jmethodID midErr  = tenv->GetMethodID(cls, "onError",  "(Ljava/lang/String;)V");
 
-        const llama_vocab* vocab = llama_model_get_vocab(ctx->model);
-        std::string accumulated;
         bool ok = false;
 
         do {
@@ -684,7 +492,10 @@ static void JNICALL nativeGenerateStreamWithMedia(JNIEnv* env, jclass, jlong jpt
             }
 
             llama_pos new_n_past = 0;
-            int32_t eres = evalChunks(ctx->mtmd, ctx->ctx, chunks, ctx->n_past, 0, 512, &new_n_past);
+            // Use the helper shipped with the pinned library. It owns its
+            // batches, handles image positions and requests final logits.
+            int32_t eres = mtmd_helper_eval_chunks(ctx->mtmd, ctx->ctx, chunks,
+                ctx->n_past, 0, llama_n_batch(ctx->ctx), true, &new_n_past);
             mtmd_input_chunks_free(chunks);
             if (eres != 0) {
                 LOGE("evalChunks failed: %d", (int)eres);
@@ -692,43 +503,16 @@ static void JNICALL nativeGenerateStreamWithMedia(JNIEnv* env, jclass, jlong jpt
             }
             ctx->n_past = new_n_past;
 
-            int generated = 0;
-            while (generated < jMaxTokens && !ctx->abort.load()) {
-                llama_token newTok = llama_sampler_sample(ctx->smpl, ctx->ctx, -1);
-                if (llama_vocab_is_eog(vocab, newTok) || newTok == ctx->id_pad) break;
-
-                llama_batch batch = llama_batch_get_one(&newTok, 1);
-                batch.pos[0]       = ctx->n_past;
-                batch.n_seq_id[0]  = 1;
-                batch.seq_id[0][0] = 0;
-                if (llama_decode(ctx->ctx, batch) != 0) {
-                    LOGE("decode failed at token %d", generated);
-                    break;
-                }
-                ctx->n_past++;
-
-                std::string piece;
-                if (tokenToPiece(vocab, newTok, piece)) {
-                    accumulated += piece;
-                    jstring jpiece = tenv->NewStringUTF(piece.c_str());
-                    tenv->CallVoidMethod(callback, midTok, jpiece);
-                    tenv->DeleteLocalRef(jpiece);
-                }
-                generated++;
-            }
-
-            ok = true;
+            ok = generateReply(ctx, tenv, callback, midTok, jMaxTokens);
         } while (false);
 
-        jstring jout = tenv->NewStringUTF(accumulated.c_str());
         if (ok) {
-            tenv->CallVoidMethod(callback, midDone, jout);
+            tenv->CallVoidMethod(callback, midDone);
         } else {
             jstring jerr = tenv->NewStringUTF("multimodal inference error");
             tenv->CallVoidMethod(callback, midErr, jerr);
             tenv->DeleteLocalRef(jerr);
         }
-        tenv->DeleteLocalRef(jout);
         tenv->DeleteGlobalRef(callback);
 
         if (attached) {
@@ -742,7 +526,6 @@ static void JNICALL nativeGenerateStreamWithMedia(JNIEnv* env, jclass, jlong jpt
         }
     });
 
-    env->ReleaseStringUTFChars(jPrompt, prompt);
 }
 
 static void JNICALL nativeAbort(JNIEnv*, jclass, jlong jptr) {
@@ -766,8 +549,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* jvm, void*) {
         {"nativeInitEngine",       "(Ljava/lang/String;Ljava/lang/String;)J",  (void*)nativeInitEngine},
         {"nativeFree",             "(J)V",                                      (void*)nativeFree},
         {"nativeGetChatTemplate",  "(J)Ljava/lang/String;",                    (void*)nativeGetChatTemplate},
-        {"nativeGenerateStream",   "(JLjava/lang/String;ILjava/lang/Object;)V", (void*)nativeGenerateStream},
-        {"nativeGenerateStreamWithMedia", "(JLjava/lang/String;[BIIILjava/lang/Object;)V", (void*)nativeGenerateStreamWithMedia},
+        {"nativeGenerateStream",   "(J[BILcom/aiyougame/companion/llm/Utf8TokenReceiver;)V", (void*)nativeGenerateStream},
+        {"nativeGenerateStreamWithMedia", "(J[B[BIIILcom/aiyougame/companion/llm/Utf8TokenReceiver;)V", (void*)nativeGenerateStreamWithMedia},
         {"nativeAbort",            "(J)V",                                      (void*)nativeAbort},
     };
     if (env->RegisterNatives(c, m, 6) < 0) {
@@ -775,7 +558,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* jvm, void*) {
         return JNI_ERR;
     }
     env->DeleteLocalRef(c);
-    __android_log_print(ANDROID_LOG_INFO,"LlamaJni","JNI_OnLoad OK — 5 methods registered");
+    __android_log_print(ANDROID_LOG_INFO,"LlamaJni","JNI_OnLoad OK — 6 methods registered");
     return JNI_VERSION_1_6;
 }
 

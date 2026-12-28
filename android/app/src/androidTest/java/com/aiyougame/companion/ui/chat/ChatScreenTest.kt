@@ -1,160 +1,83 @@
 package com.aiyougame.companion.ui.chat
 
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.waitForIdle
-import androidx.hilt.navigation.testing.HiltTestActivity
-import dagger.hilt.android.testing.HiltAndroidRule
-import org.junit.Before
+import androidx.compose.ui.test.performTextInput
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.aiyougame.companion.speech.VoiceRecognitionManager
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
+import org.junit.runner.RunWith
 
-/**
- * Compose UI tests for ChatScreen.
- *
- * Verifies:
- * - TopAppBar has all 4 icons (back, character-select, purchase, settings)
- * - Back icon callback fires on click
- * - Character-select (person) icon callback fires on click
- * - Purchase icon callback fires on click
- * - Settings icon callback fires on click
- * - Input bar is visible with correct placeholder
- *
- * These tests verify the onClick callbacks are wired correctly.
- * The NavController integration is verified separately in AppNavigation tests.
- */
+/** Real screen content, triggered without an account, a microphone or a running model. */
+@RunWith(AndroidJUnit4::class)
 class ChatScreenTest {
+    @get:Rule val compose = createComposeRule()
+    private val actions = mutableListOf<String>()
 
-    @get:Rule(order = 0)
-    val hiltRule = HiltAndroidRule()
-
-    @get:Rule(order = 1)
-    val composeTestRule = createAndroidComposeRule<HiltTestActivity>()
-
-    @Before
-    fun setup() {
-        hiltRule.inject()
-    }
-
-    @Test
-    fun chatScreen_displaysTopAppBar_withAllFourIcons() {
-        // When: ChatScreen is composed
-        composeTestRule.setContent {
-            ChatScreen(
-                onNavigateToProfile = {},
-                onNavigateToSettings = {},
-                onNavigateToPurchase = {},
-                onNavigateToCharacterSelect = {},
-                onBack = {}
+    private fun render(voice: VoiceRecognitionManager.State = VoiceRecognitionManager.State.Idle) {
+        compose.setContent {
+            var draft by remember { mutableStateOf("") }
+            ChatScreenContent(
+                uiState = ChatViewModel.UiState(usingMock = true),
+                snackbar = remember { SnackbarHostState() },
+                inputText = draft,
+                voiceState = voice,
+                onInputChanged = { draft = it },
+                onSend = { actions.add(draft) },
+                onPickImage = { actions.add("image") },
+                onVoiceClick = { actions.add("voice") },
+                onVoiceCancel = { actions.add("cancel") },
+                onNavigateToProfile = { actions.add("profile") },
+                onNavigateToSettings = { actions.add("settings") },
+                onNavigateToPurchase = { actions.add("purchase") },
+                onNavigateToCharacterSelect = { actions.add("characters") },
+                onBack = { actions.add("back") },
             )
-        }
-
-        composeTestRule.waitForIdle()
-
-        // Then: all 4 TopAppBar icons are present with correct content descriptions
-        composeTestRule.onNodeWithContentDescription("返回").assertIsDisplayed()
-        composeTestRule.onNodeWithContentDescription("选择角色").assertIsDisplayed()
-        composeTestRule.onNodeWithContentDescription("购买角色").assertIsDisplayed()
-        composeTestRule.onNodeWithContentDescription("设置").assertIsDisplayed()
-    }
-
-    @Test
-    fun chatScreen_backIcon_callsOnBack() {
-        var backCalled = false
-
-        composeTestRule.setContent {
-            ChatScreen(
-                onNavigateToProfile = {},
-                onNavigateToSettings = {},
-                onNavigateToPurchase = {},
-                onNavigateToCharacterSelect = {},
-                onBack = { backCalled = true }
-            )
-        }
-
-        composeTestRule.waitForIdle()
-
-        // When: user taps the back icon
-        composeTestRule.onNodeWithContentDescription("返回").performClick()
-
-        // Then: onBack is called
-        assert(backCalled) { "Expected back icon to call onBack" }
-    }
-
-    @Test
-    fun chatScreen_characterSelectIcon_callsOnNavigateToCharacterSelect() {
-        var characterSelectCalled = false
-
-        composeTestRule.setContent {
-            ChatScreen(
-                onNavigateToProfile = {},
-                onNavigateToSettings = {},
-                onNavigateToPurchase = {},
-                onNavigateToCharacterSelect = { characterSelectCalled = true },
-                onBack = {}
-            )
-        }
-
-        composeTestRule.waitForIdle()
-
-        // When: user taps the person/character-select icon
-        composeTestRule.onNodeWithContentDescription("选择角色").performClick()
-
-        // Then: onNavigateToCharacterSelect is called
-        assert(characterSelectCalled) {
-            "Expected character-select icon to call onNavigateToCharacterSelect"
         }
     }
 
-    @Test
-    fun chatScreen_purchaseIcon_callsOnNavigateToPurchase() {
-        var purchaseCalled = false
-
-        composeTestRule.setContent {
-            ChatScreen(
-                onNavigateToProfile = {},
-                onNavigateToSettings = {},
-                onNavigateToPurchase = { purchaseCalled = true },
-                onNavigateToCharacterSelect = {},
-                onBack = {}
-            )
+    @Test fun chatScreen_displaysTopAppBar_withAllFourIcons() {
+        render()
+        for (label in listOf("返回", "选择角色", "购买角色", "设置", "个人资料")) {
+            compose.onNodeWithContentDescription(label).assertIsDisplayed()
         }
-
-        composeTestRule.waitForIdle()
-
-        // When: user taps the purchase/shopping-cart icon
-        composeTestRule.onNodeWithContentDescription("购买角色").performClick()
-
-        // Then: onNavigateToPurchase is called
-        assert(purchaseCalled) {
-            "Expected purchase icon to call onNavigateToPurchase"
-        }
+        compose.onNodeWithText("模拟回复").assertIsDisplayed()
     }
 
-    @Test
-    fun chatScreen_settingsIcon_callsOnNavigateToSettings() {
-        var settingsCalled = false
+    private fun verifyClick(description: String, action: String) {
+        render()
+        compose.onNodeWithContentDescription(description).performClick()
+        compose.runOnIdle { assertEquals(listOf(action), actions) }
+    }
 
-        composeTestRule.setContent {
-            ChatScreen(
-                onNavigateToProfile = {},
-                onNavigateToSettings = { settingsCalled = true },
-                onNavigateToPurchase = {},
-                onNavigateToCharacterSelect = {},
-                onBack = {}
-            )
-        }
+    @Test fun chatScreen_backIcon_callsOnBack() = verifyClick("返回", "back")
+    @Test fun chatScreen_characterSelectIcon_callsOnNavigateToCharacterSelect() = verifyClick("选择角色", "characters")
+    @Test fun chatScreen_purchaseIcon_callsOnNavigateToPurchase() = verifyClick("购买角色", "purchase")
+    @Test fun chatScreen_settingsIcon_callsOnNavigateToSettings() = verifyClick("设置", "settings")
+    @Test fun avatarOpensProfile() = verifyClick("个人资料", "profile")
 
-        composeTestRule.waitForIdle()
+    @Test fun onlyNonEmptyDraftsCanBeSent() {
+        render()
+        compose.onNodeWithText("发送").assertIsNotEnabled()
+        compose.onNodeWithText("跟顾晨说些什么吧...").performTextInput("hello")
+        compose.onNodeWithText("发送").performClick()
+        compose.runOnIdle { assertEquals(listOf("hello"), actions) }
+    }
 
-        // When: user taps the settings icon
-        composeTestRule.onNodeWithContentDescription("设置").performClick()
-
-        // Then: onNavigateToSettings is called
-        assert(settingsCalled) {
-            "Expected settings icon to call onNavigateToSettings"
-        }
+    @Test fun recognitionCanBeCancelled() {
+        render(VoiceRecognitionManager.State.Recognizing())
+        compose.onNodeWithContentDescription("取消语音识别").performClick()
+        compose.runOnIdle { assertEquals(listOf("cancel"), actions) }
     }
 }

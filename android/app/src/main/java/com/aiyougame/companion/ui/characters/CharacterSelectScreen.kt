@@ -16,6 +16,9 @@ import androidx.compose.runtime.*
 
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 
@@ -23,6 +26,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
+import com.aiyougame.companion.BuildConfig
 import com.aiyougame.companion.data.model.CharacterDto
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -34,6 +38,42 @@ fun CharacterSelectScreen(
     onBack: () -> Unit,
 ) {
     val uiState by viewModel.uiState.collectAsState()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) viewModel.onScreenResumed()
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    CharacterSelectContent(
+        uiState = uiState,
+        onSelect = {
+            viewModel.selectCharacter(it)
+            onCharacterSelected(it.code)
+        },
+        onRetry = viewModel::loadCharacters,
+        onNavigateToPurchase = {
+            viewModel.onPurchaseOpened()
+            onNavigateToPurchase(it)
+        },
+        onBack = onBack,
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun CharacterSelectContent(
+    uiState: CharacterSelectViewModel.UiState,
+    onSelect: (CharacterDto) -> Unit,
+    onRetry: () -> Unit,
+    onNavigateToPurchase: (String) -> Unit,
+    onBack: () -> Unit,
+) {
+    val catalog = uiState as? CharacterSelectViewModel.UiState.Success
+    val purchasable = catalog?.unlockedCharacters?.firstOrNull()
+    val chatTarget = catalog?.ownedCharacters?.firstOrNull()
+        ?: catalog?.unlockedCharacters?.firstOrNull { BuildConfig.DEBUG && it.code == "gu_chen" }
 
     Scaffold(
         topBar = {
@@ -48,18 +88,20 @@ fun CharacterSelectScreen(
                     }
                 },
                 actions = {
-                    // Shopping cart: navigate to purchase screen
-                    IconButton(onClick = { onNavigateToPurchase("ade85259-2bd0-44e9-a27b-2c7fdb460524") }) {
+                    IconButton(
+                        enabled = purchasable != null,
+                        onClick = { purchasable?.let { onNavigateToPurchase(it.id) } },
+                    ) {
                         Icon(
                             imageVector = Icons.Default.ShoppingCart,
                             contentDescription = "购买角色",
                             tint = Color(0xFF07C160)
                         )
                     }
-                    // Debug shortcut: directly enter chat (skip character selection)
-                    // TODO: Remove before production release
-                    @Suppress("DEPRECATION")
-                    IconButton(onClick = { onCharacterSelected("gu_chen") }) {
+                    IconButton(
+                        enabled = chatTarget != null,
+                        onClick = { chatTarget?.let(onSelect) },
+                    ) {
                         Icon(
                             imageVector = Icons.Default.Chat,
                             contentDescription = "进入聊天",
@@ -88,7 +130,7 @@ fun CharacterSelectScreen(
                     ) {
                         Text(state.message, color = MaterialTheme.colorScheme.error)
                         Spacer(modifier = Modifier.height(16.dp))
-                        Button(onClick = { viewModel.loadCharacters() }) {
+                        Button(onClick = onRetry) {
                             Text("重试")
                         }
                     }
@@ -108,17 +150,11 @@ fun CharacterSelectScreen(
                                     modifier = Modifier.padding(bottom = 8.dp)
                                 )
                             }
-                            items(
-                            items = state.ownedCharacters,
-                            key = { it.id }
-                        ) { character ->
+                            items(state.ownedCharacters, key = { it.id }) { character ->
                                 CharacterCard(
                                     character = character,
                                     isOwned = true,
-                                    onClick = {
-                                        viewModel.selectCharacter(character)
-                                        onCharacterSelected(character.code)
-                                    }
+                                    onClick = { onSelect(character) }
                                 )
                             }
                         }
@@ -132,10 +168,7 @@ fun CharacterSelectScreen(
                                     modifier = Modifier.padding(bottom = 8.dp)
                                 )
                             }
-                            items(
-                            items = state.unlockedCharacters,
-                            key = { it.id }
-                        ) { character ->
+                            items(state.unlockedCharacters, key = { it.id }) { character ->
                                 CharacterCard(
                                     character = character,
                                     isOwned = false,

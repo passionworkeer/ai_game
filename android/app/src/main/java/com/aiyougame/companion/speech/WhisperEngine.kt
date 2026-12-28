@@ -29,13 +29,11 @@ class WhisperEngine @Inject constructor(
     private var nativePtr: Long = 0L
     private var isModelLoaded = false
 
-    init {
-        try {
-            System.loadLibrary("whisper_jni")
-            Log.d(TAG, "Native library loaded")
-        } catch (e: UnsatisfiedLinkError) {
-            Log.w(TAG, "Native unavailable: ${e.message}")
-        }
+    private val nativeAvailable = try {
+        System.loadLibrary("whisper_jni")
+        true
+    } catch (_: UnsatisfiedLinkError) {
+        false
     }
 
     /**
@@ -43,6 +41,9 @@ class WhisperEngine @Inject constructor(
      * Safe to call multiple times (idempotent).
      */
     suspend fun initialize(): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!nativeAvailable) {
+            return@withContext Result.failure(IllegalStateException("当前构建未启用本地语音识别"))
+        }
         if (isModelLoaded && nativePtr != 0L) return@withContext Result.success(Unit)
 
         // Download model if needed
@@ -93,7 +94,6 @@ class WhisperEngine @Inject constructor(
         try {
             val result = nativeTranscribe(nativePtr, audioFilePath)
             if (result.isNotBlank()) {
-                Log.d(TAG, "Transcribed: $result")
                 Result.success(result)
             } else {
                 Result.failure(Exception("Empty transcription"))

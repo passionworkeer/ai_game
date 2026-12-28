@@ -1,8 +1,21 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
+import { ConflictException, ForbiddenException, Injectable, Logger, UnauthorizedException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { JwtService } from '@nestjs/jwt';
 import { PrismaService } from '../prisma/prisma.service';
 import { DeviceRegisterDto } from './dto/device-register.dto';
 import { JwtPayload } from '../common/types';
+import { issueSession } from './session';
+
+function storedProfile(raw: string): Record<string, unknown> {
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>;
+  } catch {
+    // Fail before moving or deleting data when an old profile needs repair.
+  }
+  throw new ConflictException({ code: 'PROFILE_CONFLICT', message: '账号资料格式异常，未迁移' });
+}
 
 @Injectable()
 export class AuthService {
@@ -27,10 +40,15 @@ export class AuthService {
     });
 
     if (!user) {
-      user = await this.prisma.user.create({
-        data: { deviceId },
-      });
-      this.logger.log(`New user created, deviceId: ${deviceIdShort}...`);
+      try {
+        user = await this.prisma.user.create({ data: { deviceId } });
+        this.logger.log(`New user created, deviceId: ${deviceIdShort}...`);
+      } catch (error) {
+        // Another first registration may have won the unique deviceId insert.
+        if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002')) throw error;
+        user = await this.prisma.user.findUnique({ where: { deviceId } });
+        if (!user) throw error;
+      }
     } else {
       this.logger.log(`Existing user login, deviceId: ${deviceIdShort}...`);
     }
@@ -40,18 +58,12 @@ export class AuthService {
       deviceId: user.deviceId,
     };
 
-    const expiresAt = Math.floor(
-      Date.now() / 1000 + 365 * 24 * 60 * 60,
-    ); // 365d
-
-    const token = this.jwtService.sign(payload);
-
-    return { token, expiresAt, userId: user.id };
+    return { ...issueSession(this.jwtService, payload), userId: user.id };
   }
 
   /**
    * P1-B2: 手机号登录（设备匿名 → 手机号账号）
-   * 如果手机号对应的账号不存在，则关联现有设备匿名账号
+   * 新建账号使用独立设备标识，已有匿名资料通过显式迁移合并
    */
   async phoneLogin(phone: string): Promise<{
     token: string;
@@ -59,8 +71,6 @@ export class AuthService {
     userId: string;
     isNewUser: boolean;
   }> {
-    const deviceId = 'phone_' + phone.slice(0, 8);
-
     let user = await this.prisma.user.findUnique({
       where: { phone },
     });
@@ -70,12 +80,12 @@ export class AuthService {
       user = await this.prisma.user.create({
         data: {
           phone,
-          deviceId,
+          deviceId: randomUUID(),
           nickname: phone.slice(0, 3) + '****' + phone.slice(-4),
         },
       });
       isNewUser = true;
-      this.logger.log('New user created via phone login: userId=' + user.id.slice(0, 8) + ', phone=' + phone.slice(0, 3) + '...');
+      this.logger.log('New user created via phone login: userId=' + user.id.slice(0, 8));
     } else {
       this.logger.log('Existing user login via phone: userId=' + user.id.slice(0, 8));
     }
@@ -86,97 +96,59 @@ export class AuthService {
       deviceId: user.deviceId,
     };
 
-    const expiresAt = Math.floor(Date.now() / 1000 + 365 * 24 * 60 * 60);
-    const token = this.jwtService.sign(payload);
-
-    return { token, expiresAt, userId: user.id, isNewUser };
+    return { ...issueSession(this.jwtService, payload), userId: user.id, isNewUser };
   }
 
   /**
-   * P1-B2: 账号迁移（设备匿名账号 → 正式账号）
-   * 将设备匿名账号的 data 合并到正式账号
-   */
-  /**
-   * P1-B2: 账号迁移（设备匿名账号 → 正式账号）
-   * 将设备匿名账号的 data 合并到正式账号
-   * @param currentUserId JWT 中的当前用户 ID（已登录的正式账号）
-   * @param deviceId 要合并的源设备匿名账号的 deviceId
-   * @param targetType 'phone' | 'apple'
+   * Both identities must already be signed in. Never infer the destination
+   * from a database search. Preserve both accounts if a purchase conflicts.
    */
   async mergeDeviceToPhone(
     currentUserId: string,
     deviceId: string,
     targetType: 'phone' | 'apple',
-  ): Promise<{
-    mergedUserId: string;
-    purchaseCount: number;
-    profileJson: string;
-  }> {
-    // P0 SECURITY: IDOR prevention — JWT 用户必须拥有该 deviceId 对应的账号
-    const sourceUser = await this.prisma.user.findUnique({
-      where: { id: currentUserId },
-      select: { id: true, deviceId: true, profileJson: true },
-    });
-
-    if (!sourceUser) {
-      throw new Error('当前账号不存在');
+    targetToken: string,
+  ): Promise<{ mergedUserId: string; purchaseCount: number; profileJson: string }> {
+    let target: JwtPayload;
+    try {
+      target = await this.jwtService.verifyAsync<JwtPayload>(targetToken);
+    } catch {
+      throw new UnauthorizedException('请重新登录目标账号');
     }
 
-    // 验证 JWT 用户拥有该设备账号（防止冒用他人设备账号）
-    if (sourceUser.deviceId !== deviceId) {
-      throw new Error('无权迁移该设备账号');
+    const field = targetType === 'phone' ? 'phone' : 'appleId';
+    if (!target.sub || target.sub === currentUserId || !target[field]) {
+      throw new ForbiddenException('目标账号类型不匹配');
     }
 
-    // 查找目标正式账号
-    const targetField = targetType === 'phone' ? 'phone' : 'appleId';
+    return this.prisma.$transaction(async (tx) => {
+      const source = await tx.user.findUnique({ where: { id: currentUserId } });
+      const destination = await tx.user.findUnique({ where: { id: target.sub } });
+      if (!source || source.isBanned || source.role !== 'user' || source.phone || source.appleId || source.unionId ||
+          source.deviceId !== deviceId || !destination || destination.isBanned ||
+          destination[field] !== target[field]) {
+        throw new ForbiddenException('账号不符合迁移条件');
+      }
 
-    // 查找已关联该 phone/appleId 的正式账号
-    const targetUser = await this.prisma.user.findFirst({
-      where: {
-        [targetField]: { not: null },
-        id: { not: sourceUser.id },
-      },
+      const profileJson = JSON.stringify({
+        ...storedProfile(source.profileJson),
+        ...storedProfile(destination.profileJson),
+      });
+      try {
+        await tx.purchase.updateMany({
+          where: { userId: source.id },
+          data: { userId: destination.id },
+        });
+      } catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'P2002') {
+          throw new ConflictException({ code: 'PURCHASE_CONFLICT', message: '两个账号已有相同角色，未迁移' });
+        }
+        throw error;
+      }
+      await tx.user.update({ where: { id: destination.id }, data: { profileJson } });
+      await tx.user.delete({ where: { id: source.id } });
+      const purchaseCount = await tx.purchase.count({ where: { userId: destination.id } });
+      return { mergedUserId: destination.id, purchaseCount, profileJson };
     });
-
-    if (!targetUser) {
-      throw new Error('目标正式账号不存在，请先登录手机号/Apple');
-    }
-
-    // 迁移购买记录（userId 映射）
-    await this.prisma.purchase.updateMany({
-      where: { userId: sourceUser.id },
-      data: { userId: targetUser.id },
-    });
-
-    // 合并 profileJson（以目标账号为准，源账号的 profile 作为补充）
-    const sourceProfile = sourceUser.profileJson ? JSON.parse(sourceUser.profileJson) : {};
-    const targetProfile = targetUser.profileJson ? JSON.parse(targetUser.profileJson) : {};
-    const mergedProfile = { ...sourceProfile, ...targetProfile };
-
-    await this.prisma.user.update({
-      where: { id: targetUser.id },
-      data: { profileJson: JSON.stringify(mergedProfile) },
-    });
-
-    // 删除源设备账号
-    await this.prisma.user.delete({
-      where: { id: sourceUser.id },
-    });
-
-    // 统计迁移的购买记录数量
-    const purchaseCount = await this.prisma.purchase.count({
-      where: { userId: targetUser.id },
-    });
-
-    this.logger.log(
-      'Account merged: source=' + sourceUser.id.slice(0, 8) + ' -> target=' + targetUser.id.slice(0, 8) + ', purchases=' + purchaseCount,
-    );
-
-    return {
-      mergedUserId: targetUser.id,
-      purchaseCount,
-      profileJson: JSON.stringify(mergedProfile),
-    };
   }
-
 }

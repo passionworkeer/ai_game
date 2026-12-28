@@ -5,14 +5,13 @@
  * request/response cycle with fully mocked services — no DB needed.
  */
 
-import { INestApplication, Module, ValidationPipe } from '@nestjs/common';
+import { INestApplication } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import request from 'supertest';
 import { Test } from '@nestjs/testing';
 import { AppModule } from '../app.module';
-import { HttpExceptionFilter } from '../common/filters/http-exception.filter';
+import { configureApi } from '../configure-api';
 import { PrismaService } from '../prisma/prisma.service';
-import { PrismaModule } from '../prisma/prisma.module';
 
 // ------------------------------------------------------------------
 // Helper utilities
@@ -22,7 +21,7 @@ function buildToken(jwtService: JwtService, userId: string, deviceId: string): s
   return jwtService.sign({ sub: userId, deviceId });
 }
 
-const uuid = (n: number) => `00000000-0000-4000-8000-00000000000${n}`;
+const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 
 // ------------------------------------------------------------------
 // Mock Prisma service (replaces @prisma/client at runtime)
@@ -37,9 +36,9 @@ const uuid = (n: number) => `00000000-0000-4000-8000-00000000000${n}`;
 const g = globalThis as any;
 if (!g.__testMock__) {
   g.__testMock__ = {
-    user: { findUnique: jest.fn(), create: jest.fn(), update: jest.fn() },
+    user: { findUnique: jest.fn(), create: jest.fn(), update: jest.fn(), updateMany: jest.fn() },
     character: { findMany: jest.fn(), findUnique: jest.fn() },
-    purchase: { findUnique: jest.fn(), findMany: jest.fn(), upsert: jest.fn() },
+    purchase: { findUnique: jest.fn(), findMany: jest.fn(), create: jest.fn(), update: jest.fn() },
     $connect: jest.fn().mockResolvedValue(undefined),
     $disconnect: jest.fn().mockResolvedValue(undefined),
   };
@@ -67,13 +66,6 @@ class MockPrismaService {
   $disconnect = g.__testMock__.$disconnect;
 }
 
-// Proper NestJS module class (required by overrideModule)
-@Module({ providers: [MockPrismaService], exports: [MockPrismaService] })
-class MockPrismaModule {}
-
-// createStandaloneApp — uses overrideProvider to inject MockPrismaService
-// at the AppModule level. Note: PurchasesModule has its own injector so
-// its tests are skipped (see purchase describe block TODO).
 async function createStandaloneApp() {
   // Reset global mocks before each app creation to ensure test isolation
   for (const entity of Object.values(g.__testMock__) as any[]) {
@@ -91,20 +83,23 @@ async function createStandaloneApp() {
 
   const app = moduleRef.createNestApplication({ logger: false });
 
-  app.setGlobalPrefix('api/v1');
-  app.useGlobalPipes(
-    new ValidationPipe({
-      whitelist: true,
-      forbidNonWhitelisted: true,
-      transform: true,
-      transformOptions: { enableImplicitConversion: true },
-    }),
-  );
-  app.useGlobalFilters(new HttpExceptionFilter());
-
-  await app.init();
+  configureApi(app);
+  await app.listen(0, '127.0.0.1');
   return { app, mock: g.__testMock__ };
 }
+
+it('404 — uses NOT_FOUND for an unmatched API route without echoing the URL', async () => {
+  const { app } = await createStandaloneApp();
+  try {
+    const response = await request(app.getHttpServer()).get('/api/v1?fixture=missing').expect(404);
+    expect(response.body).toEqual({
+      success: false,
+      error: { code: 'NOT_FOUND', message: '请求的资源不存在' },
+    });
+  } finally {
+    await app.close();
+  }
+});
 
 // ==================================================================
 // Test suite: Auth — POST /api/v1/auth/device
@@ -316,10 +311,10 @@ describe('Purchase API Endpoints', () => {
   });
 
   describe('POST /api/v1/purchase/verify', () => {
-    it.skip('200 — should verify purchase and return modelUrl', async () => {
+    it('200 — should verify purchase and return modelUrl', async () => {
       mockPrisma.character.findUnique.mockResolvedValue(existingCharacter);
       mockPrisma.purchase.findUnique.mockResolvedValue(null);
-      mockPrisma.purchase.upsert.mockResolvedValue({
+      mockPrisma.purchase.create.mockResolvedValue({
         id: 'purchase-new', status: 'completed',
         characterId: existingCharacter.id, userId: uuid(1), amount: 5800, paidAt: new Date(),
       });
@@ -346,10 +341,7 @@ describe('Purchase API Endpoints', () => {
       });
     });
 
-    // TODO: Skip — jest.mock + compiled NestJS dist/ modules causes real PrismaClient
-    // to be loaded. Purchase endpoint uses PrismaService with real DB connection
-    // in the test environment. These scenarios are covered by E2E tests.
-    it.skip('404 — should return CHARACTER_NOT_FOUND for unknown character', async () => {
+    it('404 — should return CHARACTER_NOT_FOUND for unknown character', async () => {
       mockPrisma.character.findUnique.mockResolvedValue(null);
 
       const res = await request(app.getHttpServer())
@@ -361,7 +353,7 @@ describe('Purchase API Endpoints', () => {
       expect(res.body).toMatchObject({ success: false, error: { code: 'CHARACTER_NOT_FOUND' } });
     });
 
-    it.skip('409 — should return ALREADY_PURCHASED for duplicate purchase', async () => {
+    it('409 — should return ALREADY_PURCHASED for duplicate purchase', async () => {
       mockPrisma.character.findUnique.mockResolvedValue(existingCharacter);
       mockPrisma.purchase.findUnique.mockResolvedValue({ status: 'completed' });
 
@@ -374,18 +366,34 @@ describe('Purchase API Endpoints', () => {
       expect(res.body).toMatchObject({ success: false, error: { code: 'ALREADY_PURCHASED' } });
     });
 
-    it.skip('422 — should return PURCHASE_VERIFY_FAILED for insufficient amount', async () => {
+    it('422 — should return PURCHASE_VERIFY_FAILED for insufficient amount', async () => {
       mockPrisma.character.findUnique.mockResolvedValue(existingCharacter);
       mockPrisma.purchase.findUnique.mockResolvedValue(null);
 
       const res = await request(app.getHttpServer())
         .post('/api/v1/purchase/verify')
         .set('Authorization', `Bearer ${validToken}`)
-        .send({ characterId: existingCharacter.id, channel: 'wechat', paidAmount: 1000, paidAt: Date.now() })
-        .expect(422);
+        .send({ characterId: existingCharacter.id, channel: 'wechat', paidAmount: 1000, paidAt: Date.now() });
 
       expect(res.body).toMatchObject({ success: false, error: { code: 'PURCHASE_VERIFY_FAILED' } });
+      expect(res.status).toBe(422);
+      expect(mockPrisma.purchase.create).not.toHaveBeenCalled();
+      expect(mockPrisma.purchase.update).not.toHaveBeenCalled();
     });
+
+    it.each([{ paidAmount: 5800.5 }, { channel: 'unknown' }, { paidAt: 1e20 }])(
+      '400 — rejects malformed purchase values %p with an Android-readable error',
+      async invalid => {
+        const res = await request(app.getHttpServer())
+          .post('/api/v1/purchase/verify')
+          .set('Authorization', `Bearer ${validToken}`)
+          .send({ characterId: uuid(20), channel: 'wechat', paidAmount: 5800, paidAt: Date.now(), ...invalid })
+          .expect(400);
+        expect(res.body.error.message).toEqual(expect.any(String));
+        expect(mockPrisma.purchase.create).not.toHaveBeenCalled();
+        expect(mockPrisma.purchase.update).not.toHaveBeenCalled();
+      },
+    );
 
     it('400 — should reject missing required fields', async () => {
       const res = await request(app.getHttpServer())
@@ -530,6 +538,38 @@ describe('Sync API Endpoints', () => {
   });
 
   describe('POST /api/v1/sync/:userId', () => {
+    it.each([
+      { chatHistory: ['private'] },
+      { affectionLevel: 12 },
+      { likes: [{ message: 'private' }] },
+      { importantDates: { birthday: { text: 'private' } } },
+    ])('400 — rejects non-summary profile fields %p before persistence', async profileJson => {
+      const res = await request(app.getHttpServer())
+        .post(`/api/v1/sync/${testUserId}`)
+        .set('Authorization', `Bearer ${validToken}`)
+        .send({ profileJson })
+        .expect(400);
+      expect(res.body.error.message).toEqual(expect.any(String));
+      expect(res.body.error.message).not.toContain('private');
+      expect(mockPrisma.user.update).not.toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ profileJson: expect.anything() }),
+      }));
+    });
+
+    it('200 — accepts structured profile fields from Android', async () => {
+      const profileJson = { likes: ['tea'], dislikes: null, currentMood: 'neutral', importantDates: { birthday: '0312' } };
+      mockPrisma.user.findUnique.mockResolvedValue(mockUserRecord);
+      mockPrisma.user.update.mockResolvedValue(mockUserRecord);
+      await request(app.getHttpServer())
+        .post(`/api/v1/sync/${testUserId}`)
+        .set('Authorization', `Bearer ${validToken}`)
+        .send({ profileJson })
+        .expect(200);
+      expect(mockPrisma.user.update).toHaveBeenCalledWith({
+        where: { id: testUserId }, data: { profileJson: JSON.stringify(profileJson) },
+      });
+    });
+
     it('200 — should update nickname and profileJson', async () => {
       const updatedUser = {
         ...mockUserRecord,
@@ -559,7 +599,6 @@ describe('Sync API Endpoints', () => {
 
     it('200 — should return success when body is empty (no-op)', async () => {
       mockPrisma.user.findUnique.mockResolvedValue(mockUserRecord);
-      mockPrisma.user.update.mockResolvedValue({ ...mockUserRecord, updatedAt: new Date() });
 
       const res = await request(app.getHttpServer())
         .post(`/api/v1/sync/${testUserId}`)
@@ -567,9 +606,12 @@ describe('Sync API Endpoints', () => {
         .send({})
         .expect(200);
 
-      expect(res.body).toMatchObject({ success: true, data: { updatedAt: expect.any(Number) } });
-      // lastActive update is called in JwtStrategy.validate() — expected for all authenticated requests
-      // So we mock it instead of asserting it wasn't called
+      expect(res.body).toMatchObject({ success: true, data: { updatedAt: mockUserRecord.updatedAt.getTime() } });
+      expect(mockPrisma.user.update).not.toHaveBeenCalled();
+      expect(mockPrisma.user.updateMany).toHaveBeenCalledWith({
+        where: { id: testUserId, updatedAt: mockUserRecord.updatedAt, lastActive: { lt: expect.any(Date) } },
+        data: { lastActive: expect.any(Date), updatedAt: mockUserRecord.updatedAt },
+      });
     });
 
     it('403 — should return FORBIDDEN when JWT userId !== :userId', async () => {

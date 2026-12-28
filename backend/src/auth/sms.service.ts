@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 
 /**
  * 短信验证码服务
@@ -17,7 +17,8 @@ interface SmsCodeEntry {
 }
 
 @Injectable()
-export class SmsService {
+export class SmsService implements OnModuleDestroy {
+  private readonly cleanupTimer: NodeJS.Timeout;
   private readonly logger = new Logger(SmsService.name);
   /** In-memory store: phone -> { code, expiresAt, count24h } */
   private codeStore = new Map<string, SmsCodeEntry>();
@@ -27,7 +28,7 @@ export class SmsService {
 
   constructor() {
     // 定期清理过期验证码（每5分钟）
-    setInterval(() => {
+    this.cleanupTimer = setInterval(() => {
       const now = Date.now();
       for (const [phone, entry] of this.codeStore.entries()) {
         if (entry.expiresAt < now) {
@@ -35,6 +36,11 @@ export class SmsService {
         }
       }
     }, 5 * 60 * 1000);
+  }
+
+  onModuleDestroy(): void {
+    clearInterval(this.cleanupTimer);
+    this.codeStore.clear();
   }
 
   /**
@@ -64,13 +70,11 @@ export class SmsService {
       count24h: currentCount + 1,
     });
 
-    this.logger.log('SMS code sent to ' + phone.slice(0, 3) + '****' + phone.slice(-4) + ': ' + code);
+    // This archive has no provider. Never publish codes or phone numbers
+    // through application logs, including when using the local mock.
+    this.logger.debug('Mock SMS generated. No message was sent.');
 
-    // Phase 2 简化：Mock，直接打印到日志
-    // 生产：调用阿里云/腾讯云 SMS API
-    // await this.sendSmsViaAliyun(phone, code);
-
-    return { success: true, message: '验证码已发送' };
+    return { success: true, message: '本地演示未接入短信发送' };
   }
 
   /**

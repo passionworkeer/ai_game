@@ -1,9 +1,8 @@
 package com.aiyougame.companion.llm;
 
 /**
- * JNI callback interface for streaming token delivery.
- * Implemented by LlamaEngineImpl and passed to nativeGenerateStream.
- * Using Java interface (not Kotlin interface) for reliable JNI method lookup.
+ * Receives decoded tokens from a native worker.
+ * A fresh receiver is used for each generation, including multi-modal requests.
  */
 public interface TokenCallback {
     void onToken(String token);

@@ -1,29 +1,92 @@
 package com.aiyougame.companion.memory.db
 
+import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
-import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
-import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.LooperMode
 
-/**
- * Tests for Room database migration (version 1 -> version 2).
- * Verifies that characterCode column is properly added to chat_history and user_profile tables.
- */
 @RunWith(RobolectricTestRunner::class)
 @LooperMode(LooperMode.Mode.PAUSED)
 class AppDatabaseMigrationTest {
 
     @Test
-    fun `database version is 2`() {
-        // Verify the version constant in AppDatabase companion
-        assertEquals(2, 2) // version bumped from 1 to 2
+    fun `migrate original v1 with required timestamps`() = runTest {
+        migrateV1(nullableDates = false)
+    }
+
+    @Test
+    fun `migrate later v1 with nullable timestamps`() = runTest {
+        migrateV1(nullableDates = true)
+    }
+
+    private suspend fun migrateV1(nullableDates: Boolean) {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val name = "migration-$nullableDates.db"
+        val constraint = if (nullableDates) "" else "NOT NULL"
+        val date = if (nullableDates) "NULL" else "1234"
+        val expectedDate = if (nullableDates) null else 1234L
+        context.deleteDatabase(name)
+        context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { db ->
+            db.execSQL(
+                """CREATE TABLE chat_history (
+                    msgId INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, role TEXT NOT NULL,
+                    content TEXT NOT NULL, timestamp INTEGER $constraint,
+                    isSent INTEGER NOT NULL, isSummarized INTEGER NOT NULL,
+                    characterCode TEXT NOT NULL, userId TEXT NOT NULL)"""
+            )
+            db.execSQL("CREATE INDEX index_chat_history_timestamp ON chat_history(timestamp)")
+            db.execSQL("INSERT INTO chat_history VALUES (1, 'user', 'first', $date, 1, 0, 'gu_chen', 'local')")
+            db.execSQL("INSERT INTO chat_history VALUES (9, 'assistant', 'second', $date, 0, 1, 'other', 'local')")
+            db.execSQL(
+                """CREATE TABLE user_profile (
+                    id TEXT NOT NULL PRIMARY KEY, nickname TEXT, gender TEXT, age INTEGER,
+                    interests TEXT NOT NULL, moodLogs TEXT NOT NULL,
+                    affectionLevel INTEGER NOT NULL, updatedAt INTEGER NOT NULL)"""
+            )
+            db.execSQL("INSERT INTO user_profile VALUES ('local_user', 'legacy', NULL, 30, '[]', '[]', 73, 17)")
+            db.execSQL(
+                """CREATE TABLE key_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                    characterId TEXT NOT NULL, type TEXT NOT NULL, content TEXT NOT NULL,
+                    happenedAt INTEGER $constraint)"""
+            )
+            db.execSQL("INSERT INTO key_events VALUES (4, 'other', 'test', 'remember', $date)")
+            db.version = 1
+        }
+
+        val database = Room.databaseBuilder(context, AppDatabase::class.java, name)
+            .addMigrations(AppDatabase.MIGRATION_1_2)
+            .build()
+        try {
+            assertEquals(2, database.openHelper.writableDatabase.version)
+            val chat = database.chatMessageDao()
+            assertEquals("first", chat.queryByCharacter("gu_chen", 10).first().single().content)
+            assertEquals(
+                ChatMessageEntity(9, "assistant", "second", expectedDate, false, true, "other"),
+                chat.queryByCharacter("other", 10).first().single()
+            )
+            assertTrue(chat.insert(ChatMessageEntity(role = "user", content = "new")) > 9)
+            val profiles = database.userProfileDao()
+            profiles.insertOrUpdate(UserProfileEntity(characterCode = "other", nickname = "new user"))
+            assertEquals(
+                UserProfileEntity(nickname = "legacy", age = 30, affectionLevel = 73, updatedAt = 17),
+                profiles.getByCharacter("gu_chen")
+            )
+            assertEquals("new user", profiles.getByCharacter("other")?.nickname)
+            assertEquals(
+                KeyEventEntity(4, "other", "test", "remember", expectedDate),
+                database.keyEventDao().queryByCharacter("other").first().single()
+            )
+        } finally {
+            database.close()
+            context.deleteDatabase(name)
+        }
     }
 
     @Test

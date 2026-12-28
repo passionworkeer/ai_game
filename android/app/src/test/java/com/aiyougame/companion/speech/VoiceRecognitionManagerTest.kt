@@ -1,6 +1,10 @@
 package com.aiyougame.companion.speech
 
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.test.StandardTestDispatcher
+import org.junit.After
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -23,16 +27,74 @@ import org.robolectric.shadows.ShadowLog
 @Config(shadows = [ShadowLog::class])
 class VoiceRecognitionManagerTest {
 
+    private val dispatcher = StandardTestDispatcher()
     private val mockRecorder = mock<AudioRecorder>()
     private val mockWhisper = mock<WhisperEngine>()
     private lateinit var manager: VoiceRecognitionManager
 
     @Before
     fun setup() {
-        manager = VoiceRecognitionManager(mockRecorder, mockWhisper)
+        manager = VoiceRecognitionManager(mockRecorder, mockWhisper, dispatcher)
     }
 
     // ── Synchronous / State Transition Tests ─────────────────────────────────
+
+    @After
+    fun teardown() {
+        manager.destroy()
+    }
+
+    @Test
+    fun `WAV header matches the declared 16 kHz mono 16-bit format`() {
+        val bytes = wavHeader(32000)
+        val header = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(44, bytes.size)
+        assertEquals("RIFF", String(bytes, 0, 4))
+        assertEquals(32036, header.getInt(4))
+        assertEquals("WAVEfmt ", String(bytes, 8, 8))
+        assertEquals(1, header.getShort(20).toInt())
+        assertEquals(1, header.getShort(22).toInt())
+        assertEquals(16000, header.getInt(24))
+        assertEquals(32000, header.getInt(28))
+        assertEquals(2, header.getShort(32).toInt())
+        assertEquals(16, header.getShort(34).toInt())
+        assertEquals("data", String(bytes, 36, 4))
+        assertEquals(32000, header.getInt(40))
+    }
+
+    @Test
+    fun `failed model initialization deletes the temporary file`() = runTest {
+        val temp = File.createTempFile("recording", ".wav")
+        try {
+            whenever(mockRecorder.startRecording()).doReturn(temp.absolutePath)
+            whenever(mockRecorder.stopRecording(temp.absolutePath)).doReturn(true)
+            whenever(mockWhisper.initialize()).doReturn(Result.failure(IllegalStateException("unavailable")))
+            assertTrue(manager.startRecording())
+            manager.stopRecording()
+            dispatcher.scheduler.advanceUntilIdle()
+            assertTrue(manager.state.value is VoiceRecognitionManager.State.Error)
+            assertFalse(temp.exists())
+        } finally {
+            temp.delete()
+        }
+    }
+
+    @Test
+    fun `cancelling queued recognition does not overwrite a new session`() = runTest {
+        whenever(mockRecorder.startRecording()).thenReturn("/cache/old.wav", "/cache/new.wav")
+        whenever(mockRecorder.stopRecording(any())).doReturn(true)
+        assertTrue(manager.startRecording())
+        manager.stopRecording()
+        assertTrue(manager.state.value is VoiceRecognitionManager.State.Recognizing)
+        manager.cancel()
+        assertTrue(manager.startRecording())
+        dispatcher.scheduler.advanceUntilIdle()
+        assertEquals(VoiceRecognitionManager.State.Recording("/cache/new.wav"), manager.state.value)
+        verify(mockWhisper, never()).transcribe(any())
+        manager.destroy()
+        assertFalse(manager.startRecording())
+        assertEquals(VoiceRecognitionManager.State.Idle, manager.state.value)
+    }
 
     @Test
     fun `hasPermission delegates to recorder - returns true`() {
@@ -151,8 +213,7 @@ class VoiceRecognitionManagerTest {
         assertTrue(manager.state.value is VoiceRecognitionManager.State.Recording)
 
         manager.stopRecording()
-        // stopRecording() launches an IO coroutine; wait for it to complete.
-        Thread.sleep(200)
+        dispatcher.scheduler.advanceUntilIdle()
 
         assertEquals(
             VoiceRecognitionManager.State.Error("录音保存失败"),
@@ -171,8 +232,7 @@ class VoiceRecognitionManagerTest {
 
         manager.startRecording()
         manager.stopRecording()
-        // IO coroutine runs whisper.initialize() (mocked, instant), then sets Error.
-        Thread.sleep(200)
+        dispatcher.scheduler.advanceUntilIdle()
 
         val state = manager.state.value
         assertTrue(state is VoiceRecognitionManager.State.Error)
@@ -192,8 +252,7 @@ class VoiceRecognitionManagerTest {
         assertTrue(manager.state.value is VoiceRecognitionManager.State.Recording)
 
         manager.stopRecording()
-        // IO coroutine runs whisper.transcribe() (mocked, instant), then sets Done.
-        Thread.sleep(200)
+        dispatcher.scheduler.advanceUntilIdle()
 
         assertEquals(
             VoiceRecognitionManager.State.Done("transcribed text"),
@@ -213,8 +272,7 @@ class VoiceRecognitionManagerTest {
 
         manager.startRecording()
         manager.stopRecording()
-        // IO coroutine runs whisper.transcribe() (mocked), catches failure, sets Error.
-        Thread.sleep(200)
+        dispatcher.scheduler.advanceUntilIdle()
 
         val state = manager.state.value
         assertTrue(state is VoiceRecognitionManager.State.Error)

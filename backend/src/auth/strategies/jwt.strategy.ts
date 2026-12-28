@@ -4,6 +4,19 @@ import { ExtractJwt, Strategy } from 'passport-jwt';
 import { JwtPayload, CurrentUserPayload } from '../../common/types';
 import { PrismaService } from '../../prisma/prisma.service';
 
+// Prisma refreshes @updatedAt on every write. Keep activity out of the sync
+// timestamp and drop delayed updates after a profile change or a newer visit.
+export async function recordActivity(
+  prisma: PrismaService,
+  user: { id: string; updatedAt: Date },
+  seenAt = new Date(),
+) {
+  return prisma.user.updateMany({
+    where: { id: user.id, updatedAt: user.updatedAt, lastActive: { lt: seenAt } },
+    data: { lastActive: seenAt, updatedAt: user.updatedAt },
+  });
+}
+
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy) {
   constructor(private readonly prisma: PrismaService) {
@@ -22,7 +35,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     try {
       const user = await this.prisma.user.findUnique({
         where: { id: payload.sub },
-        select: { id: true, deviceId: true, isBanned: true, role: true },
+        select: { id: true, deviceId: true, isBanned: true, role: true, updatedAt: true },
       });
 
       if (user) {
@@ -37,12 +50,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
           });
         }
 
-        this.prisma.user
-          .update({
-            where: { id: payload.sub },
-            data: { lastActive: new Date() },
-          })
-          .catch(() => { /* ignore */ });
+        void recordActivity(this.prisma, user).catch(() => { /* best-effort analytics */ });
       }
     } catch (err) {
       if (err instanceof ForbiddenException) throw err;

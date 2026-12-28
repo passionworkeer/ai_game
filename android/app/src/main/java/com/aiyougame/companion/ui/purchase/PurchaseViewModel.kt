@@ -43,6 +43,7 @@ class PurchaseViewModel @Inject constructor(
     private val _uiState = MutableStateFlow<PurchaseUiState>(PurchaseUiState.Idle)
     val uiState: StateFlow<PurchaseUiState> = _uiState.asStateFlow()
 
+    private val confirmed = mutableSetOf<String>()
     private val _purchaseResult = MutableStateFlow<PurchaseResult>(PurchaseResult.Idle)
     val purchaseResult: StateFlow<PurchaseResult> = _purchaseResult.asStateFlow()
 
@@ -63,8 +64,13 @@ class PurchaseViewModel @Inject constructor(
     }
 
     fun verifyPurchase(characterId: String, channel: String, amount: Int) {
+        val catalog = uiState.value as? PurchaseUiState.Success
+        if (characterId in confirmed || catalog?.ownedCharacters?.any { it.id == characterId } == true) {
+            return
+        }
+        // Claim the click synchronously, before the coroutine or recomposition can run.
+        if (!_purchaseResult.compareAndSet(PurchaseResult.Idle, PurchaseResult.Loading)) return
         viewModelScope.launch {
-            _purchaseResult.value = PurchaseResult.Loading
             purchaseRepository.verifyPurchase(
                 VerifyPurchaseRequest(
                     characterId = characterId,
@@ -75,6 +81,7 @@ class PurchaseViewModel @Inject constructor(
                     signature = null,
                 )
             ).onSuccess {
+                confirmed.add(characterId)
                 _purchaseResult.value = PurchaseResult.Success
                 loadCharacters() // refresh list
             }.onFailure { e ->
@@ -89,6 +96,6 @@ class PurchaseViewModel @Inject constructor(
     }
 
     fun resetPurchaseResult() {
-        _purchaseResult.value = PurchaseResult.Idle
+        if (_purchaseResult.value !is PurchaseResult.Loading) _purchaseResult.value = PurchaseResult.Idle
     }
 }

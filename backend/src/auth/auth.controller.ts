@@ -81,7 +81,7 @@ export class AuthController {
    * 设备匿名账号 → 正式账号（手机/Apple）迁移
    * 合并策略：
    *   - 购买记录：保留（通过 purchase.userId 映射）
-   *   - 聊天记录：通过 sync.profileJson 迁移
+   *   - 聊天记录保留在设备上，仅迁移结构化摘要
    *   - 云同步：以正式账号为准
    */
   @Post('merge')
@@ -95,6 +95,7 @@ export class AuthController {
       user.userId,
       dto.deviceId,
       dto.targetType,
+      dto.targetToken,
     );
     return { success: true, data: result };
   }

@@ -49,6 +49,29 @@ class CharacterSelectViewModelTest {
     }
 
     @Test
+    fun `returning from purchase refreshes once and makes the new character selectable`() = runTest {
+        val target = testCharacters.first { !it.isOwned }
+        val updated = testCharacters.map { if (it.id == target.id) it.copy(isOwned = true) else it }
+        coEvery { charactersRepository.getCharacters() } returnsMany listOf(
+            Result.success(testCharacters), Result.success(updated),
+        )
+        val vm = createViewModel()
+        vm.onScreenResumed()
+        advanceUntilIdle()
+        val before = assertIs<CharacterSelectViewModel.UiState.Success>(vm.uiState.value)
+        assertTrue(target in before.unlockedCharacters)
+        vm.onPurchaseOpened()
+        vm.onScreenResumed()
+        vm.onScreenResumed()
+        advanceUntilIdle()
+        val after = assertIs<CharacterSelectViewModel.UiState.Success>(vm.uiState.value)
+        assertTrue(after.unlockedCharacters.none { it.id == target.id })
+        vm.selectCharacter(after.ownedCharacters.single { it.id == target.id })
+        verify { tokenManager.saveSelectedCharacter(target.code) }
+        coVerify(exactly = 2) { charactersRepository.getCharacters() }
+    }
+
+    @Test
     fun `initial uiState is Loading`() = runTest {
         coEvery { charactersRepository.getCharacters() } returns Result.success(emptyList())
 

@@ -30,97 +30,31 @@ class PromptManager @Inject constructor(
     //  Public API
     // ──────────────────────────────────────────────────────────────
 
-    /**
-     * Convenience overload — extracts [UserProfileEntity] and [KeyEventEntity] from [snapshot].
-     */
+    /** Snapshots already contain display-ready, character-specific memory.
+     * Preserve all three layers instead of trying to parse them back into entities. */
     fun buildSystemPrompt(
         characterId: String,
         affectionLevel: Int,
         snapshot: MemoryManager.MemorySnapshot,
     ): String {
-        // Parse userProfile string into a synthetic UserProfileEntity for the existing builder
-        val userProfile: UserProfileEntity? = snapshot.userProfile
-            .takeIf { it.isNotBlank() && it != "（暂无用户画像）" }
-            ?.let { parseUserProfileString(it) }
-
-        val recentEvents: List<KeyEventEntity> = snapshot.keyEvents
-            .takeIf { it.isNotBlank() && it != "（暂无关键事件）" }
-            ?.let { parseKeyEventsString(it) }
-            ?: emptyList()
-
-        return buildSystemPrompt(
-            characterId = characterId,
-            affectionLevel = affectionLevel,
-            userProfile = userProfile,
-            recentEvents = recentEvents,
-        )
+        val memory = listOf(snapshot.userProfile, snapshot.keyEvents, snapshot.recentContext)
+            .filter { it.isNotBlank() }
+            .joinToString("\n")
+        return assemble(characterId, affectionLevel, memory)
     }
 
-    /**
-     * Parse a userProfile snapshot string back into a [UserProfileEntity].
-     * Parses lines like "昵称：xxx", "喜好：xxx", "好感度：xx/100".
-     */
-    private fun parseUserProfileString(text: String): UserProfileEntity {
-        var nickname: String? = null
-        var interests: String? = null
-        var affectionLevel: Int? = null
-        text.lines().forEach { line ->
-            when {
-                line.startsWith("昵称：") -> nickname = line.removePrefix("昵称：").trim()
-                line.startsWith("喜好：") -> {
-                    val raw = line.removePrefix("喜好：").trim()
-                    if (raw.isNotBlank()) {
-                        interests = "[" + raw.split("、").joinToString(",") { "\"$it\"" } + "]"
-                    }
-                }
-                line.startsWith("好感度：") -> {
-                    val raw = line.removePrefix("好感度：").trim().substringBefore("/")
-                    affectionLevel = raw.toIntOrNull()
-                }
-            }
-        }
-        return UserProfileEntity(
-            nickname = nickname,
-            interests = interests ?: "",
-            affectionLevel = affectionLevel ?: 50,
-        )
-    }
-
-    /**
-     * Parse a keyEvents snapshot string back into a list of [KeyEventEntity].
-     * Parses lines like "[birthday] 用户生日：xxx".
-     */
-    private fun parseKeyEventsString(text: String): List<KeyEventEntity> {
-        return text.lines()
-            .filter { it.startsWith("[") }
-            .mapNotNull { line ->
-                val closeBracket = line.indexOf(']')
-                if (closeBracket < 0) return@mapNotNull null
-                val type = line.substring(1, closeBracket).trim()
-                val content = line.substring(closeBracket + 1).trim()
-                KeyEventEntity(
-                    characterId = "",
-                    type = type,
-                    content = content,
-                    happenedAt = 0L,
-                )
-            }
-    }
-
-    /**
-     * Full overload with raw entities.
-     */
     fun buildSystemPrompt(
         characterId: String,
         affectionLevel: Int,
         userProfile: UserProfileEntity?,
         recentEvents: List<KeyEventEntity>,
-    ): String {
+    ): String = assemble(characterId, affectionLevel, buildMemorySnapshot(userProfile, recentEvents))
+
+    private fun assemble(characterId: String, affectionLevel: Int, memorySection: String): String {
         val intimacyLevel = IntimacyLevel.from(affectionLevel)
 
         val baseSection   = loadCharacterBase(characterId)
         val intimacySection = intimacyLoader.load(characterId, intimacyLevel)
-        val memorySection = buildMemorySnapshot(userProfile, recentEvents)
         val toolSpec      = loadToolSpec()
 
         return buildString {
@@ -131,7 +65,11 @@ class PromptManager @Inject constructor(
             }
             appendLine()
             appendLine("{MEMORY_SNAPSHOT}")
-            appendLine(memorySection)
+            appendLine(
+                memorySection
+                    .replace("{MEMORY_SNAPSHOT}", "｛MEMORY_SNAPSHOT｝")
+                    .replace("{/MEMORY_SNAPSHOT}", "｛/MEMORY_SNAPSHOT｝")
+            )
             appendLine("{/MEMORY_SNAPSHOT}")
             appendLine()
             appendLine(toolSpec)
@@ -146,6 +84,8 @@ class PromptManager @Inject constructor(
         return runCatching {
             context.assets.open("prompts/characters/${characterId.lowercase()}_base.txt")
                 .bufferedReader().use { it.readText() }
+        }.recoverCatching {
+            context.assets.open("prompts/default.txt").bufferedReader().use { it.readText() }
         }.getOrDefault("## 角色基础设定\n\n[角色ID: $characterId]")
     }
 

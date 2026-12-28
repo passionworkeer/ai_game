@@ -1,12 +1,12 @@
 package com.aiyougame.companion.speech
 
 import android.util.Log
+import com.aiyougame.companion.di.IoDispatcher
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import javax.inject.Inject
-import javax.inject.Singleton
 
 /**
  * Manages the voice recognition lifecycle: recording -> transcription -> result.
@@ -20,10 +20,11 @@ import javax.inject.Singleton
  * - [Done] — transcription complete with result text
  * - [Error] — transcription failed
  */
-@Singleton
+// Per ViewModel. A destroyed recording scope must not be reused by the next character.
 class VoiceRecognitionManager @Inject constructor(
     private val audioRecorder: AudioRecorder,
     private val whisperEngine: WhisperEngine,
+    @IoDispatcher io: CoroutineDispatcher = Dispatchers.IO,
 ) {
     companion object {
         private const val TAG = "VoiceRecognitionManager"
@@ -41,9 +42,10 @@ class VoiceRecognitionManager @Inject constructor(
     val state: StateFlow<State> = _state.asStateFlow()
 
     /** Structured scope — cancelled on [destroy()], preventing orphaned coroutines. */
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val scope = CoroutineScope(io + SupervisorJob())
 
-    private var recordingJob: Job? = null
+    private var recordingJob: Deferred<Unit>? = null
+    private var recognitionJob: Job? = null
 
     /**
      * Check if RECORD_AUDIO permission is granted.
@@ -54,8 +56,9 @@ class VoiceRecognitionManager @Inject constructor(
      * Start recording audio.
      * @return True if recording started successfully.
      */
+    @Synchronized
     fun startRecording(): Boolean {
-        if (_state.value !is State.Idle) {
+        if (!scope.isActive || _state.value !is State.Idle) {
             Log.w(TAG, "Cannot start recording, state is not Idle")
             return false
         }
@@ -69,9 +72,22 @@ class VoiceRecognitionManager @Inject constructor(
         _state.value = State.Recording(filePath)
 
         // Start recording coroutine — scoped so it is cancelled on [destroy()]
-        recordingJob = scope.launch {
-            audioRecorder.recordToFile(filePath) {
-                stopRecording()
+        recordingJob = scope.async {
+            try {
+                audioRecorder.recordToFile(filePath) {
+                    synchronized(this@VoiceRecognitionManager) {
+                        if ((_state.value as? State.Recording)?.filePath == filePath) stopRecording()
+                    }
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                synchronized(this@VoiceRecognitionManager) {
+                    if (_state.compareAndSet(State.Recording(filePath), State.Error("录音保存失败"))) {
+                        audioRecorder.cancelRecording()
+                    }
+                }
+                throw error
             }
         }
 
@@ -81,6 +97,7 @@ class VoiceRecognitionManager @Inject constructor(
     /**
      * Stop recording and start transcription.
      */
+    @Synchronized
     fun stopRecording() {
         val currentState = _state.value
         if (currentState !is State.Recording) {
@@ -88,64 +105,66 @@ class VoiceRecognitionManager @Inject constructor(
             return
         }
 
-        recordingJob?.cancel()
-        recordingJob = null
-
         val filePath = currentState.filePath
+        // Keep the writer cancellable until the recognizer has finished awaiting it.
+        val writer = recordingJob
         if (!audioRecorder.stopRecording(filePath)) {
+            writer?.cancel()
+            audioRecorder.cancelRecording()
             _state.value = State.Error("录音保存失败")
             return
         }
 
-        // Start transcription — ensure Whisper is initialized first
         _state.value = State.Recognizing()
-
-        scope.launch {
-            // Initialize Whisper engine if not yet ready (triggers model download on first use)
-            if (!whisperEngine.isReady()) {
-                val initResult = whisperEngine.initialize()
-                if (initResult.isFailure) {
-                    _state.value = State.Error("语音模型初始化失败: ${initResult.exceptionOrNull()?.message}")
-                    return@launch
-                }
-            }
-
-            val result = whisperEngine.transcribe(filePath)
-
-            if (result.isSuccess) {
-                val text = result.getOrThrow()
-                _state.value = State.Done(text)
-            } else {
-                val exception = result.exceptionOrNull()
-                val message = when (exception) {
-                    is NotYetIntegratedException -> "语音识别功能正在准备中"
-                    else -> exception?.message ?: "识别失败，请重试"
-                }
-                _state.value = State.Error(message)
-            }
-
-            // Clean up temp file
+        recognitionJob = scope.launch {
             try {
+                writer?.await()
+                ensureActive()
+                if (!whisperEngine.isReady()) {
+                    whisperEngine.initialize().getOrThrow()
+                }
+                ensureActive()
+                val result = whisperEngine.transcribe(filePath)
+                ensureActive()
+                val next = result.fold(
+                    onSuccess = { State.Done(it) },
+                    onFailure = {
+                        val message = if (it is NotYetIntegratedException) "语音识别功能正在准备中"
+                            else it.message ?: "识别失败，请重试"
+                        State.Error(message)
+                    }
+                )
+                synchronized(this@VoiceRecognitionManager) {
+                    ensureActive()
+                    _state.value = next
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                synchronized(this@VoiceRecognitionManager) {
+                    ensureActive()
+                    _state.value = State.Error(if (writer?.isCancelled == true) "录音保存失败" else "语音模型初始化失败")
+                }
+            } finally {
                 java.io.File(filePath).delete()
-            } catch (_: Exception) {}
+            }
         }
     }
 
-    /**
-     * Cancel the current recording and return to idle.
-     */
+    @Synchronized
     fun cancel() {
         recordingJob?.cancel()
         recordingJob = null
+        recognitionJob?.cancel()
+        recognitionJob = null
         audioRecorder.cancelRecording()
         _state.value = State.Idle
     }
 
-    /**
-     * Reset to idle state (e.g., after text is used).
-     */
+    @Synchronized
     fun reset() {
-        _state.value = State.Idle
+        if (_state.value is State.Recording || _state.value is State.Recognizing) cancel()
+        else _state.value = State.Idle
     }
 
     /**
@@ -159,7 +178,9 @@ class VoiceRecognitionManager @Inject constructor(
      * Destroy the manager, cancelling all pending coroutines.
      * Call this from ViewModel.onCleared() or when the manager is no longer needed.
      */
+    @Synchronized
     fun destroy() {
+        cancel()
         scope.cancel()
         Log.d(TAG, "destroyed — all coroutines cancelled")
     }

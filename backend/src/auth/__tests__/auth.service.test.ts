@@ -13,7 +13,7 @@ describe('AuthService', () => {
       create: jest.Mock;
     };
   };
-  let mockJwt: { sign: jest.Mock };
+  let mockJwt: { sign: jest.Mock; decode: jest.Mock };
 
   const validDeviceId = 'a1b2c3d4-e5f6-7890-abcd-ef1234567890';
   const validDto: DeviceRegisterDto = {
@@ -32,6 +32,7 @@ describe('AuthService', () => {
 
     mockJwt = {
       sign: jest.fn().mockReturnValue('mock-jwt-token'),
+      decode: jest.fn(() => ({ exp: Math.floor(Date.now() / 1000) + 365 * 86400 })),
     };
 
     const module: TestingModule = await Test.createTestingModule({
@@ -142,6 +143,15 @@ describe('AuthService', () => {
 
       expect(result.expiresAt).toBeGreaterThanOrEqual(expectedMin);
       expect(result.expiresAt).toBeLessThanOrEqual(expectedMax);
+    });
+
+    it('returns the signed lifetime instead of assuming the default duration', async () => {
+      const expiresAt = Math.floor(Date.now() / 1000) + 300;
+      mockJwt.decode.mockReturnValue({ exp: expiresAt });
+      mockPrisma.user.findUnique.mockResolvedValue({ id: 'existing-user-id', deviceId: validDeviceId });
+      const result = await service.deviceRegister(validDto);
+      expect(result.expiresAt).toBe(expiresAt);
+      expect(mockJwt.decode).toHaveBeenCalledWith(result.token);
     });
 
     it('should handle device without optional fields (clientVersion, platform)', async () => {

@@ -1,124 +1,71 @@
-# 真机演示指南 — Gemma 4 本地推理
+# Android 本地演示
 
-> **Phase 3 状态**：Ollama HTTP 引擎已完成验证。方式 C（Ollama HTTP）为当前推荐方案，无需 NDK，无需 GGUF 下载。
->
-> Phase 2 ✅ 完成 | Phase 3 🔄 进行中：支持 Ollama HTTP 引擎真机验证
+首次启动需要 NestJS 后端完成匿名设备注册。Android 默认通过模拟器的 `10.0.2.2` 访问电脑，真机可通过 USB 反向端口转发。默认构建使用 Ollama HTTP，不编译 JNI，也不下载手机端模型。旧 NDK 演示脚本见 [archive/](archive/)。
 
-## 准备工作（只需做一次）
+## 1. 在电脑上启动隔离的演示后端
 
-### 0. 安装 JDK 17（必须）
+需要 Node.js 22.12 或更高版本和 npm。以下命令在仓库根目录的 Bash 终端中运行。SQLite 文件保存在新建的临时目录内，测试用签名密钥只对本次启动生效。
 
-Android Gradle Plugin 需要 **Java 17+** 才能编译/打包。
-
-- 推荐安装：JDK 17（或更高）
-- 确保命令行可用：`java -version` 显示 17+
-- 或者在 `android/gradle.properties` 里配置 `org.gradle.java.home`
-
-### 1. 手机开启开发者模式
-```
-设置 → 关于手机 → 连续点击"版本号"7次 → 输入PIN码 → 开启成功
-设置 → 开发者选项 → USB调试 = 开启
-```
-> 注意：不需要root，不需要解BL锁。
-
-### 2. 电脑安装 Android NDK（如果还没装）
-
-运行 **install-ndk.bat**，或手动下载：
-- 下载地址：https://developer.android.com/ndk/downloads
-- 选择：`Android NDK r26b` for Windows
-- 安装到：`%LOCALAPPDATA%\Android\Sdk\ndk\26.1.10809160`
-
----
-
-## 编译 + 部署（每次演示前运行）
-
-### 方式 A：一键搞定（推荐）
-```
-phone-demo-setup.bat
-```
-自动完成：安装NDK → 编译C++ → 算SHA-256 → 打包APK → 推送模型
-
-### 方式 B：分步执行
 ```bash
-# Step 1: 编译原生库（首次需5-15分钟，之后2-3分钟）
-build-native.bat
+cd backend
+npm ci --ignore-scripts
+export DEMO_DIR="$(mktemp -d)"
+export DATABASE_URL="file:$DEMO_DIR/demo.db"
+export JWT_SECRET="$(node -p "require('node:crypto').randomUUID()")"
+export HOST=127.0.0.1 PORT=3000
+npm run prisma:generate
+npx --no-install prisma db push --skip-generate
+npm run build
+node dist/prisma/seed.js
+node dist/main.js
+```
 
-# Step 2: 打包APK（包含native libs）
+仅对新建的空库使用 `db push`。当前 `prisma/schema.prisma` 使用 SQLite，旧迁移 SQL 留有 PostgreSQL 语法，无法直接用于新建 SQLite 演示库。请保留终端中的临时目录路径，以便演示后清理。重建空库时也要使用全新的测试设备数据，避免旧的本地登录状态指向已删除的用户。
+
+## 2. 可选的 Ollama 服务
+
+电脑上启动已有的 Ollama 服务，并用 `curl http://127.0.0.1:11434/api/tags` 确认模型名称。通过 `-PollamaModel=模型名称` 选用自己已有的本地模型。缺省名称沿用历史配置。启动时无法连接 Ollama 会进入带标识的预设回复模式，恢复服务后重新进入聊天页。服务可用但模型不存在时会提示回复失败。
+
+聊天原文和好感度保存在设备的 Room 数据库中。HTTP 推理会把本轮文字和包含近期对话、偏好与关键事件的提示词发给配置的 Ollama 主机。请仅在可信电脑上用虚构内容测试。后端资料同步是另一条链路，见 [API 契约](docs/API_CONTRACT.md)。
+
+## 3. 编译并安装
+
+准备 JDK 17、Android SDK Platform 34、Build Tools 34.0.0 和 adb。设置 `JAVA_HOME` 与 `ANDROID_HOME` 后，另开一个 Bash 终端进入仓库根目录。以下命令适用于已启动的 Android 模拟器。将 `MODEL` 改为第 2 步中的模型名。只体验预设回复时可以省略 `-PollamaModel` 参数。
+
+```bash
 cd android
-.\gradlew.bat :app:assembleDebug
-
-# Step 3: 安装到手机
+MODEL=your-local-model
+bash gradlew :app:assembleDebug -PollamaModel="$MODEL"
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
----
+用测试手机时请改用下面的命令。先确认 adb 只连接了目标测试设备，且设备上没有需要保留的同名应用数据。无需开放电脑的局域网端口。
 
-### 方式 C：Ollama HTTP 引擎（无需 NDK，推荐开发验证）
-
-无需编译原生库，直接用 Windows Ollama 通过 HTTP 调用模型。
-**优势**：绕过 ARM/x86 架构限制，Windows 直接验证 Prompt 人设效果
-
-#### Step 1: 确认 Ollama 运行
-```powershell
-# 启动 Ollama（如果还没运行）
-ollama serve
-
-# 确认模型已加载
-curl http://127.0.0.1:11434/api/tags
-```
-确保模型 `gemma-4-e2b-uncensored` 在列表中。
-
-#### Step 2: 配置 App 使用 Ollama
-编辑 `android/app/build.gradle.kts`：
-```kotlin
-val OLLAMA_ENABLED = true  // ← 改成 true
-// URL 配置（模拟器用 10.0.2.2，真机用电脑局域网 IP）
-buildConfigField("String", "OLLAMA_URL", "http://10.0.2.2:11434")
-// 真机时改成: "http://192.168.x.x:11434"
-buildConfigField("String", "OLLAMA_MODEL", "gemma-4-e2b-uncensored")
-```
-
-#### Step 3: 编译 + 安装
 ```bash
 cd android
-./gradlew assembleDebug
+MODEL=your-local-model
+adb reverse tcp:3000 tcp:3000
+adb reverse tcp:11434 tcp:11434
+bash gradlew :app:assembleDebug -PdemoHost=127.0.0.1 -PollamaModel="$MODEL"
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-#### Step 4: 一键检查环境
-双击 `check_deps.bat` 检查所有依赖是否就绪。
+`-PdemoHost` 同时配置后端和 Ollama 地址，只允许原网络策略中的模拟器或回环地址。Windows 可在已配置环境变量的终端中用 `gradlew.bat` 替换 `bash gradlew`。
 
+## 4. 手动核对与恢复
 
-## 查看日志（调试用）
+1. 打开应用，确认首次注册成功并显示角色列表。种子数据仅包含默认角色。在演示构建中可使用角色列表顶栏的聊天图标进入。
+2. 快速发送两条不同的文字，检查两轮回复各自在原位置结束。退出再进入，检查消息顺序。
+3. 如有多个测试角色，在生成过程中切换角色，检查旧回复没有追加到新会话。
+4. 停止本次启动的后端，清理演示临时目录。用过 USB 转发时分别执行 `adb reverse --remove tcp:3000` 和 `adb reverse --remove tcp:11434`，仅移除本次添加的映射。
+
+原生 llama.cpp 与 Whisper 为历史实验。只有显式设置 `-PbuildNative=true` 或 `-PollamaEnabled=false` 才会启用 CMake 并需要仓库锁定的子模块（`git submodule update --init`）、NDK 27.1.12297006 和 CMake 3.22.1，运行推理还需要与设备兼容的本地模型文件。默认 HTTP 演示只覆盖文字，不声明麦克风权限。只有显式启用原生构建时才会声明录音权限，开始录音前仍需用户同意。语音输入和图片理解不在默认验证范围内。
+
+以下为可选的 ARM64 调试包构建命令，从仓库根目录执行。模型不会在编译时下载。此包不包含已验证的模型、语音或真机运行结果。
 
 ```bash
-# 实时查看 OllamaEngine 日志
-adb logcat -s OllamaEngine:V ChatViewModel:V *:S
-
-# 过滤关键词：inference、token、model、error
-adb logcat | findstr "inference token model error"
+git submodule update --init
+(cd android && CMAKE_BUILD_PARALLEL_LEVEL=2 bash gradlew --max-workers=1 :app:assembleDebug -Pandroid.injected.build.abi=arm64-v8a -PollamaEnabled=false)
 ```
 
----
-
-## 快速检查清单（方式 C — Ollama HTTP）
-
-- [ ] 手机开启了 USB 调试
-- [ ] Ollama 已启动（`ollama serve`）
-- [ ] Ollama 模型就绪（`curl http://127.0.0.1:11434/api/tags`）
-- [ ] 手机和电脑在同一WiFi
-- [ ] 麦克风权限已授权
-- [ ] 聊天界面输入文字
-- [ ] 看到 AI 回复流式输出
-
----
-
-## 性能参考
-
-| 手机 | SoC | 推理速度 |
-|------|-----|---------|
-| 小米 13 | Snapdragon 8 Gen 2 | ~15-20 tok/s |
-| Pixel 8 | Tensor G3 | ~10-15 tok/s |
-| Redmi Note 12 | Snapdragon 4 | ~5-8 tok/s |
-
-> Q4_0 量化，context=4096，CPU-only（无 Vulkan）。真机实测为准。
+归档原型中的短信没有接入发送商，Apple 身份校验与支付验证也没有完成生产接入。勿使用真实个人信息、订单或付款。

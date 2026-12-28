@@ -45,6 +45,35 @@ class PurchaseViewModelTest {
     }
 
     @Test
+    fun `rapid taps and a delayed catalog refresh cannot repeat a confirmed purchase`() = runTest {
+        coEvery { purchaseRepository.verifyPurchase(any()) } returns Result.success(
+            VerifyPurchaseResponse("fixture-order", "completed", "")
+        )
+        coEvery { charactersRepository.getCharacters() } returns Result.success(emptyList())
+        viewModel.verifyPurchase("fixture", "alipay", 100)
+        viewModel.resetPurchaseResult()
+        viewModel.verifyPurchase("fixture", "alipay", 100)
+        advanceUntilIdle()
+        assertIs<PurchaseResult.Success>(viewModel.purchaseResult.value)
+        viewModel.resetPurchaseResult()
+        viewModel.verifyPurchase("fixture", "alipay", 100)
+        advanceUntilIdle()
+        coVerify(exactly = 1) { purchaseRepository.verifyPurchase(any()) }
+    }
+
+    @Test
+    fun `owned characters are never submitted to the purchase endpoint`() = runTest {
+        coEvery { charactersRepository.getCharacters() } returns Result.success(listOf(
+            CharacterDto("owned", "fixture", "已拥有", "", 100, null, "", true),
+        ))
+        viewModel.loadCharacters()
+        advanceUntilIdle()
+        viewModel.verifyPurchase("owned", "alipay", 100)
+        advanceUntilIdle()
+        coVerify(exactly = 0) { purchaseRepository.verifyPurchase(any()) }
+    }
+
+    @Test
     fun `loadCharacters separates owned and unowned characters`() = runTest {
         coEvery { charactersRepository.getCharacters() } returns Result.success(listOf(
             CharacterDto("1", "gu_chen", "顾晨", "desc", 5800, null, "url", true),

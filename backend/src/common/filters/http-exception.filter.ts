@@ -29,22 +29,25 @@ export class HttpExceptionFilter implements ExceptionFilter {
       if (typeof res === 'object' && res !== null) {
         const resObj = res as Record<string, unknown>;
         code = (resObj['code'] as string) || this.getCodeFromStatus(status);
-        message =
-          (resObj['message'] as string) ||
-          (Array.isArray(resObj['message'])
-            ? (resObj['message'] as string[]).join(', ')
-            : exception.message);
+        const detail = resObj.message;
+        if (typeof detail === 'string') message = detail;
+        else if (Array.isArray(detail)) message = detail.join(', ');
+        else message = exception.message;
       } else {
         code = this.getCodeFromStatus(status);
         message = exception.message;
       }
-    } else if (exception instanceof Error) {
-      message = exception.message;
     }
 
-    this.logger.error(
-      `${request.method} ${request.url} -> ${status} [${code}] ${message}`,
-    );
+    // Nest's unmatched-route text includes the request path and query.
+    // Domain exceptions already supply their own resource-specific codes.
+    if (status === HttpStatus.NOT_FOUND && code === ErrorCodes.NOT_FOUND) {
+      message = '请求的资源不存在';
+    }
+
+    // The Android envelope expects a string. Keep raw paths, query parameters
+    // and internal exception text out of logs and client responses.
+    this.logger.error(`${request.method} -> ${status} [${code}]`);
 
     response.status(status).json({
       success: false,
@@ -64,7 +67,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
       case 403:
         return 'FORBIDDEN';
       case 404:
-        return ErrorCodes.CHARACTER_NOT_FOUND;
+        return ErrorCodes.NOT_FOUND;
       case 409:
         return ErrorCodes.ALREADY_PURCHASED;
       case 422:

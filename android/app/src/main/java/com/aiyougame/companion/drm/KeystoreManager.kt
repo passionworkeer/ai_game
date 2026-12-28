@@ -32,8 +32,8 @@ class KeystoreManager @Inject constructor() {
     companion object {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEY_SIZE_RSA = 2048
-        private const val OAEP_DIGEST = "SHA-256"
-        private const val OAEP_MGF_DIGEST = "SHA-256"
+        private const val OAEP_DIGEST = KeyProperties.DIGEST_SHA256
+        private const val OAEP_MGF_DIGEST = KeyProperties.DIGEST_SHA256
     }
 
     private val keyStore: KeyStore by lazy {
@@ -58,7 +58,7 @@ class KeystoreManager @Inject constructor() {
         )
             .setKeySize(KEY_SIZE_RSA)
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_RSA_OAEP)
-            .setDigests(OAEP_DIGEST, OAEP_MGF_DIGEST)
+            .setDigests(KeyProperties.DIGEST_SHA256)
             // Note: StrongBox (hardware-backed) requires API 31+
             // Fallback to TEE if StrongBox unavailable
             .build()

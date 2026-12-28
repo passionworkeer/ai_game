@@ -28,13 +28,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.aiyougame.companion.speech.VoiceRecognitionManager
-import com.aiyougame.companion.ui.chat.ChatMessageUi
-import com.aiyougame.companion.ui.chat.ChatViewModel
+import com.aiyougame.companion.BuildConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -49,28 +54,44 @@ fun ChatScreen(
     onNavigateToCharacterSelect: () -> Unit,
     onBack: () -> Unit,
 ) {
-    var inputText by remember { mutableStateOf("") }
-    var voiceState by remember { mutableStateOf<VoiceRecognitionManager.State>(VoiceRecognitionManager.State.Idle) }
-    var showVoicePermissionDenied by remember { mutableStateOf(false) }
-    var showImageError by remember { mutableStateOf<String?>(null) }
+    val uiState by viewModel.uiState.collectAsState()
+    val sessionId = uiState.sessionId
+    var inputText by remember(sessionId) { mutableStateOf("") }
+    var voiceState by remember(sessionId) { mutableStateOf<VoiceRecognitionManager.State>(VoiceRecognitionManager.State.Idle) }
+    var showVoicePermissionDenied by remember(sessionId) { mutableStateOf(false) }
+    var showImageError by remember(sessionId) { mutableStateOf<String?>(null) }
+    var pendingPermission by remember(sessionId) { mutableStateOf(false) }
+    var pendingCaption by remember(sessionId) { mutableStateOf<String?>(null) }
 
-    val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
     val context = LocalContext.current
 
-    val uiState by viewModel.uiState.collectAsState()
-
-    // CRITICAL FIX: Use Hilt-injected VoiceRecognitionManager from ChatViewModel.
-    // Previous manual `remember { VoiceRecognitionManager(...) }` bypassed Hilt DI,
-    // causing native resource leaks and multiple AudioRecord instances.
-    val voiceManager = viewModel.voiceRecognitionManager
-
-    // Collect voice state from the Hilt-managed singleton
+    val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(viewModel) {
+        viewModel.events.collect { event ->
+            when (event) {
+                is ChatViewModel.UiEvent.Error -> snackbar.showSnackbar(event.message)
+            }
+        }
+    }
+    val voiceManager = viewModel.voiceRecognitionManager
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, voiceManager) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) voiceManager.cancel()
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            voiceManager.cancel()
+        }
+    }
+
+    LaunchedEffect(viewModel, sessionId) {
         viewModel.voiceState.collect { state ->
             voiceState = state
-            if (state is com.aiyougame.companion.speech.VoiceRecognitionManager.State.Done) {
-                inputText = state.text
+            if (state is VoiceRecognitionManager.State.Done) {
+                inputText = state.text.take(ChatViewModel.MAX_MESSAGE_LENGTH)
                 viewModel.voiceRecognitionManager.reset()
             }
         }
@@ -80,6 +101,8 @@ fun ChatScreen(
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
+        if (!pendingPermission || viewModel.uiState.value.sessionId != sessionId) return@rememberLauncherForActivityResult
+        pendingPermission = false
         if (granted) {
             voiceManager.startRecording()
         } else {
@@ -91,18 +114,107 @@ fun ChatScreen(
     val imagePickerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
+        val caption = pendingCaption
+        pendingCaption = null
+        if (uri == null || caption == null || viewModel.uiState.value.sessionId != sessionId) {
+            return@rememberLauncherForActivityResult
+        }
         coroutineScope.launch {
             try {
-                val (rgb, w, h) = decodeToRgb(context, uri, 512)
-                viewModel.sendImageMessage(rgb, w, h, caption = inputText.ifBlank { "请描述这张图片" })
-                inputText = ""
-            } catch (e: Exception) {
-                showImageError = e.message ?: "图片处理失败"
+                val (rgb, w, h) = decodeToRgb(context, uri)
+                viewModel.sendImageMessage(rgb, w, h, caption, sessionId)
+                if (inputText == caption) inputText = ""
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                showImageError = "图片读取失败，请重新选择"
             }
         }
     }
 
+    ChatScreenContent(
+        uiState = uiState,
+        snackbar = snackbar,
+        inputText = inputText,
+        voiceState = voiceState,
+        onInputChanged = { if (it.length <= ChatViewModel.MAX_MESSAGE_LENGTH) inputText = it },
+        onSend = {
+            if (inputText.isNotBlank()) {
+                viewModel.sendMessage(inputText)
+                inputText = ""
+            }
+        },
+        onPickImage = {
+            pendingCaption = inputText
+            imagePickerLauncher.launch("image/*")
+        },
+        onVoiceClick = {
+            when (voiceState) {
+                VoiceRecognitionManager.State.Idle -> {
+                    if (voiceManager.hasPermission()) {
+                        voiceManager.startRecording()
+                    } else {
+                        pendingPermission = true
+                        permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                }
+                is VoiceRecognitionManager.State.Recording -> voiceManager.stopRecording()
+                is VoiceRecognitionManager.State.Error -> voiceManager.reset()
+                is VoiceRecognitionManager.State.Recognizing, is VoiceRecognitionManager.State.Done -> Unit
+            }
+        },
+        onVoiceCancel = voiceManager::cancel,
+        onNavigateToProfile = onNavigateToProfile,
+        onNavigateToSettings = onNavigateToSettings,
+        onNavigateToPurchase = onNavigateToPurchase,
+        onNavigateToCharacterSelect = onNavigateToCharacterSelect,
+        onBack = onBack,
+    )
+
+    if (showVoicePermissionDenied) {
+        AlertDialog(
+            onDismissRequest = { showVoicePermissionDenied = false },
+            title = { Text("麦克风权限") },
+            text = { Text("语音输入需要麦克风权限，请在设置中开启。") },
+            confirmButton = {
+                TextButton(onClick = { showVoicePermissionDenied = false }) {
+                    Text("确定")
+                }
+            }
+        )
+    }
+
+    showImageError?.let { msg ->
+        AlertDialog(
+            onDismissRequest = { showImageError = null },
+            title = { Text("图片发送失败") },
+            text = { Text(msg) },
+            confirmButton = {
+                TextButton(onClick = { showImageError = null }) { Text("确定") }
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ChatScreenContent(
+    uiState: ChatViewModel.UiState,
+    snackbar: SnackbarHostState,
+    inputText: String,
+    voiceState: VoiceRecognitionManager.State,
+    onInputChanged: (String) -> Unit,
+    onSend: () -> Unit,
+    onPickImage: () -> Unit,
+    onVoiceClick: () -> Unit,
+    onVoiceCancel: () -> Unit,
+    onNavigateToProfile: () -> Unit,
+    onNavigateToSettings: () -> Unit,
+    onNavigateToPurchase: () -> Unit,
+    onNavigateToCharacterSelect: () -> Unit,
+    onBack: () -> Unit,
+) {
+    val listState = rememberLazyListState()
     LaunchedEffect(uiState.messages.size) {
         if (uiState.messages.isNotEmpty()) {
             listState.animateScrollToItem(uiState.messages.size - 1)
@@ -110,6 +222,7 @@ fun ChatScreen(
     }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             TopAppBar(
                 navigationIcon = {
@@ -125,13 +238,26 @@ fun ChatScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.padding(end = 8.dp)
                     ) {
-                        Surface(shape = CircleShape, modifier = Modifier.size(36.dp), color = Color(0xFFE1BEE7)) {
-                            Box(contentAlignment = Alignment.Center) { Text("顾", color = Color.White) }
+                        Surface(
+                            onClick = onNavigateToProfile,
+                            shape = CircleShape,
+                            modifier = Modifier.size(36.dp).semantics { contentDescription = "个人资料" },
+                            color = Color(0xFFE1BEE7),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) { Text(uiState.characterName.take(1), color = Color.White) }
                         }
                         Spacer(modifier = Modifier.width(12.dp))
                         Column {
-                            Text("顾晨", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFF111111))
-                            Text("在线", fontSize = 12.sp, color = Color(0xFF07C160))
+                            Text(uiState.characterName, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFF111111))
+                            Text(
+                                when {
+                                    uiState.usingMock -> "模拟回复"
+                                    BuildConfig.OLLAMA_ENABLED -> "Ollama 主机推理"
+                                    else -> "本机推理"
+                                },
+                                fontSize = 12.sp,
+                                color = Color(0xFF07C160),
+                            )
                         }
                         Spacer(modifier = Modifier.width(12.dp))
                         Surface(shape = RoundedCornerShape(12.dp), color = Color(0xFFFFE0E2)) {
@@ -160,41 +286,14 @@ fun ChatScreen(
         },
         bottomBar = {
             ChatInputBar(
+                characterName = uiState.characterName,
                 inputText = inputText,
-                onInputChanged = { inputText = it },
-                onSend = {
-                    if (inputText.isNotBlank()) {
-                        viewModel.sendMessage(inputText)
-                        inputText = ""
-                        coroutineScope.launch { listState.animateScrollToItem(uiState.messages.size) }
-                    }
-                },
-                onPickImage = { imagePickerLauncher.launch("image/*") },
+                onInputChanged = onInputChanged,
+                onSend = onSend,
+                onPickImage = onPickImage,
                 voiceState = voiceState,
-                onVoiceClick = {
-                    when (voiceState) {
-                        is VoiceRecognitionManager.State.Idle -> {
-                            if (voiceManager.hasPermission()) {
-                                voiceManager.startRecording()
-                            } else {
-                                permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                            }
-                        }
-                        is VoiceRecognitionManager.State.Recording -> {
-                            voiceManager.stopRecording()
-                        }
-                        is VoiceRecognitionManager.State.Recognizing -> {
-                            // Do nothing while recognizing
-                        }
-                        is VoiceRecognitionManager.State.Done -> {
-                            // Text already filled in inputText
-                        }
-                        is VoiceRecognitionManager.State.Error -> {
-                            voiceManager.reset()
-                        }
-                    }
-                },
-                onVoiceCancel = { voiceManager.cancel() }
+                onVoiceClick = onVoiceClick,
+                onVoiceCancel = onVoiceCancel,
             )
         }
     ) { paddingValues ->
@@ -211,40 +310,16 @@ fun ChatScreen(
             items(uiState.messages, key = { it.id }) { msg ->
                 when {
                     msg.isToolCall -> ToolCallCard(msg.text)
-                    msg.isTyping -> TypingIndicatorBubble()
-                    else -> ChatBubble(msg)
+                    msg.isTyping && msg.text.isEmpty() -> TypingIndicatorBubble(uiState.characterName)
+                    else -> ChatBubble(msg, uiState.characterName)
                 }
             }
         }
     }
-
-    if (showVoicePermissionDenied) {
-        AlertDialog(
-            onDismissRequest = { showVoicePermissionDenied = false },
-            title = { Text("麦克风权限") },
-            text = { Text("语音输入需要麦克风权限，请在设置中开启。") },
-            confirmButton = {
-                TextButton(onClick = { showVoicePermissionDenied = false }) {
-                    Text("确定")
-                }
-            }
-        )
-    }
-
-    showImageError?.let { msg ->
-        AlertDialog(
-            onDismissRequest = { showImageError = null },
-            title = { Text("图片发送失败") },
-            text = { Text(msg) },
-            confirmButton = {
-                TextButton(onClick = { showImageError = null }) { Text("确定") }
-            }
-        )
-    }
 }
 
 @Composable
-fun ChatBubble(msg: ChatMessageUi) {
+fun ChatBubble(msg: ChatMessageUi, characterName: String = "顾晨") {
     val isUser = msg.isFromUser
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -252,7 +327,7 @@ fun ChatBubble(msg: ChatMessageUi) {
     ) {
         if (!isUser) {
             Surface(shape = CircleShape, modifier = Modifier.size(40.dp), color = Color(0xFFE1BEE7)) {
-                Box(contentAlignment = Alignment.Center) { Text("顾", color = Color.White) }
+                Box(contentAlignment = Alignment.Center) { Text(characterName.take(1), color = Color.White) }
             }
             Spacer(modifier = Modifier.width(8.dp))
         }
@@ -284,10 +359,10 @@ fun ChatBubble(msg: ChatMessageUi) {
 }
 
 @Composable
-fun TypingIndicatorBubble() {
+fun TypingIndicatorBubble(characterName: String = "顾晨") {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Surface(shape = CircleShape, modifier = Modifier.size(40.dp), color = Color(0xFFE1BEE7)) {
-            Box(contentAlignment = Alignment.Center) { Text("顾", color = Color.White) }
+            Box(contentAlignment = Alignment.Center) { Text(characterName.take(1), color = Color.White) }
         }
         Spacer(modifier = Modifier.width(8.dp))
         Surface(
@@ -344,6 +419,7 @@ fun ChatInputBar(
     voiceState: VoiceRecognitionManager.State,
     onVoiceClick: () -> Unit,
     onVoiceCancel: () -> Unit,
+    characterName: String = "顾晨",
 ) {
     val isRecording = voiceState is VoiceRecognitionManager.State.Recording
     val isRecognizing = voiceState is VoiceRecognitionManager.State.Recognizing
@@ -386,7 +462,7 @@ fun ChatInputBar(
                             isRecognizing -> "识别中..."
                             isDone -> "识别完成"
                             isError -> "识别失败"
-                            else -> "跟顾晨说些什么吧..."
+                            else -> "跟${characterName}说些什么吧..."
                         },
                         color = Color.LightGray
                     )
@@ -407,6 +483,7 @@ fun ChatInputBar(
             // Image button
             IconButton(
                 onClick = onPickImage,
+                enabled = !BuildConfig.OLLAMA_ENABLED,
                 modifier = Modifier.size(48.dp)
             ) {
                 Text("图", color = Color(0xFF757575), fontWeight = FontWeight.Bold)
@@ -417,7 +494,7 @@ fun ChatInputBar(
             // Voice button
             if (isRecording || isRecognizing) {
                 IconButton(
-                    onClick = if (isRecording) onVoiceClick else {{}},
+                    onClick = if (isRecording) onVoiceClick else onVoiceCancel,
                     modifier = Modifier.size(48.dp)
                 ) {
                     if (isRecording) {
@@ -437,7 +514,7 @@ fun ChatInputBar(
                         }
                     } else {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(24.dp),
+                            modifier = Modifier.size(24.dp).semantics { contentDescription = "取消语音识别" },
                             color = Color(0xFF757575),
                             strokeWidth = 2.dp
                         )
@@ -446,6 +523,7 @@ fun ChatInputBar(
             } else {
                 IconButton(
                     onClick = onVoiceClick,
+                    enabled = BuildConfig.NATIVE_ENABLED,
                     modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
@@ -471,39 +549,45 @@ fun ChatInputBar(
     }
 }
 
-private suspend fun decodeToRgb(context: android.content.Context, uri: Uri, maxSide: Int): Triple<ByteArray, Int, Int> =
+private const val MAX_IMAGE_SIDE = 512
+
+internal fun imageSampleSize(width: Int, height: Int): Int {
+    require(width > 0 && height > 0) { "无效图片尺寸" }
+    // BitmapFactory rounds down to a power of two. Round the requested sample
+    // up first to cap decoded memory even on very large or panoramic images.
+    var sample = 1
+    while (sample.toLong() * MAX_IMAGE_SIDE < maxOf(width, height)) sample *= 2
+    return sample
+}
+
+private suspend fun decodeToRgb(context: android.content.Context, uri: Uri): Triple<ByteArray, Int, Int> =
     withContext(Dispatchers.IO) {
-        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            ?: throw IllegalStateException("无法读取图片")
-
-        val opts0 = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts0)
-        val srcW = opts0.outWidth
-        val srcH = opts0.outHeight
-        if (srcW <= 0 || srcH <= 0) throw IllegalStateException("无效图片尺寸")
-
-        val scale = maxOf(srcW, srcH).toFloat() / maxSide.toFloat()
-        val sample = if (scale <= 1f) 1 else scale.toInt().coerceAtLeast(1)
-
+        val resolver = context.contentResolver
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
         val opts = BitmapFactory.Options().apply {
             inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
-            inSampleSize = sample
+            inSampleSize = imageSampleSize(bounds.outWidth, bounds.outHeight)
         }
-        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        val bmp = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
             ?: throw IllegalStateException("图片解码失败")
-
-        val w = bmp.width
-        val h = bmp.height
-        val pixels = IntArray(w * h)
-        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
-        bmp.recycle()
-
-        val rgb = ByteArray(w * h * 3)
-        var di = 0
-        for (p in pixels) {
-            rgb[di++] = ((p shr 16) and 0xFF).toByte()
-            rgb[di++] = ((p shr 8) and 0xFF).toByte()
-            rgb[di++] = (p and 0xFF).toByte()
+        try {
+            val w = bmp.width
+            val h = bmp.height
+            require(w in 1..MAX_IMAGE_SIDE && h in 1..MAX_IMAGE_SIDE)
+            val row = IntArray(w)
+            val rgb = ByteArray(w * h * 3)
+            var dst = 0
+            for (y in 0 until h) {
+                bmp.getPixels(row, 0, w, 0, y, w, 1)
+                for (pixel in row) {
+                    rgb[dst++] = (pixel shr 16).toByte()
+                    rgb[dst++] = (pixel shr 8).toByte()
+                    rgb[dst++] = pixel.toByte()
+                }
+            }
+            Triple(rgb, w, h)
+        } finally {
+            bmp.recycle()
         }
-        Triple(rgb, w, h)
     }

@@ -4,6 +4,7 @@ import com.aiyougame.companion.data.api.AiyougameApi
 import com.aiyougame.companion.data.model.ProfileJson
 import com.aiyougame.companion.data.model.SyncProfileRequest
 import com.aiyougame.companion.data.model.SyncProfileResponse
+import com.aiyougame.companion.data.model.SyncProfileUpdateResponse
 import com.aiyougame.companion.data.prefs.TokenManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -40,7 +41,7 @@ class SyncRepository @Inject constructor(
     suspend fun updateProfile(
         nickname: String?,
         profileJson: ProfileJson?
-    ): Result<SyncProfileResponse> = withContext(Dispatchers.IO) {
+    ): Result<SyncProfileUpdateResponse> = withContext(Dispatchers.IO) {
         val userId = tokenManager.getUserId()
             ?: return@withContext Result.failure(Exception("Not logged in — cannot update profile"))
 

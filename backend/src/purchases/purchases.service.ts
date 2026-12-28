@@ -5,6 +5,7 @@ import {
   UnprocessableEntityException,
   Logger,
 } from '@nestjs/common';
+import { Prisma, Purchase } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { VerifyPurchaseDto } from './dto/verify-purchase.dto';
 import { CurrentUserPayload, ErrorCodes } from '../common/types';
@@ -43,12 +44,11 @@ export class PurchasesService {
       },
     });
 
-    if (existing && existing.status === 'completed') {
-      throw new ConflictException({
-        code: ErrorCodes.ALREADY_PURCHASED,
-        message: '已购买该角色',
-      });
-    }
+    const alreadyPurchased = () => new ConflictException({
+      code: ErrorCodes.ALREADY_PURCHASED,
+      message: '已购买该角色',
+    });
+    if (existing?.status === 'completed') throw alreadyPurchased();
 
     if (dto.paidAmount < character.price) {
       throw new UnprocessableEntityException({
@@ -63,32 +63,31 @@ export class PurchasesService {
       );
     }
 
-    const paidAtDate = new Date(dto.paidAt);
-
-    const purchase = await this.prisma.purchase.upsert({
-      where: {
-        userId_characterId: {
-          userId: currentUser.userId,
-          characterId: dto.characterId,
-        },
-      },
-      update: {
-        channel: dto.channel,
-        channelOrderId: dto.channelOrderId ?? null,
-        amount: dto.paidAmount,
-        status: 'completed',
-        paidAt: paidAtDate,
-      },
-      create: {
-        userId: currentUser.userId,
-        characterId: dto.characterId,
-        channel: dto.channel,
-        channelOrderId: dto.channelOrderId ?? null,
-        amount: dto.paidAmount,
-        status: 'completed',
-        paidAt: paidAtDate,
-      },
-    });
+    const owner = { userId: currentUser.userId, characterId: dto.characterId };
+    const data = {
+      channel: dto.channel,
+      channelOrderId: dto.channelOrderId ?? null,
+      amount: dto.paidAmount,
+      status: 'completed',
+      paidAt: new Date(dto.paidAt),
+    };
+    let purchase: Purchase;
+    try {
+      // An insert can only win once. For a pending row also check its owner
+      // and status in the write, so a retry cannot overwrite the first order.
+      purchase = existing
+        ? await this.prisma.purchase.update({
+            where: { id: existing.id, ...owner, status: { not: 'completed' } },
+            data,
+          })
+        : await this.prisma.purchase.create({ data: { ...owner, ...data } });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError &&
+          error.code === (existing ? 'P2025' : 'P2002')) {
+        throw alreadyPurchased();
+      }
+      throw error;
+    }
 
     this.logger.log(
       'Purchase verified for user ' + currentUser.userId.slice(0, 8) + '..., character: ' + character.code,
@@ -155,8 +154,12 @@ export class PurchasesService {
       return;
     }
 
-    await this.prisma.purchase.update({
-      where: { id: purchase.id },
+    const updated = await this.prisma.purchase.updateMany({
+      where: {
+        id: purchase.id,
+        channelOrderId: outTradeNo,
+        status: { not: 'completed' },
+      },
       data: {
         status: 'completed',
         channel: channel,
@@ -165,6 +168,7 @@ export class PurchasesService {
       },
     });
 
+    if (!updated.count) return;
     this.logger.log('Purchase updated via callback: purchaseId=' + purchase.id.slice(0, 8) + ', channel=' + channel);
   }
 }

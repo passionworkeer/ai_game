@@ -95,6 +95,9 @@ data class ProfileJson(
     val importantDates: Map<String, String>?
 )
 
+/** POST acknowledges a write. GET returns the full profile. */
+data class SyncProfileUpdateResponse(val updatedAt: Long)
+
 data class SyncProfileResponse(
     val nickname: String,
     val profileJson: ProfileJson,

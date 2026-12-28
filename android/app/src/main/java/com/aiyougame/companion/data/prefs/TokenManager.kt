@@ -32,7 +32,11 @@ class TokenManager @Inject constructor(
     fun isLoggedIn(): Boolean {
         val token = getToken()
         val expiresAt = getExpiresAt()
-        return token != null && System.currentTimeMillis() < expiresAt
+        // NestJS returns Unix seconds. Earlier Android fixtures and cached
+        // sessions also use milliseconds. Avoid multiplying untrusted values.
+        val nowMs = System.currentTimeMillis()
+        val now = if (expiresAt in 1L..9_999_999_999L) nowMs / 1000 else nowMs
+        return !token.isNullOrBlank() && now < expiresAt
     }
 
     fun getDeviceId(): String? = prefs.getString(KEY_DEVICE_ID, null)
